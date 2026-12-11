@@ -271,8 +271,17 @@ func TestStreamReturnsAtErrorBeforeContextCancel(t *testing.T) {
 	if n := strings.Count(body, "data: [DONE]"); n != 1 {
 		t.Errorf("want exactly one [DONE], got %d: %q", n, body)
 	}
-	if strings.Contains(body, `"finish_reason":"stop"`) {
-		t.Errorf("error 后的 done 不得再写 chunk: %q", body)
+	// 2026-12-11（Plan B）：上游 event:error 的终态帧改成
+	// 「标准 chunk（错误文本放 delta.content、finish_reason=stop）+ error 对象 + [DONE]」。
+	// 所以 finish_reason:"stop" **会出现一次**（那是终态 chunk，客户端靠它看到错误）。
+	//
+	// 旧断言「error 后的 done 不得再写 chunk」= 断言 finish_reason 完全不出现，
+	// 与 Plan B 冲突了。
+	//
+	// 真正要保证的语义没变：**上游 error 之后的 event:done 不得再写第二个 chunk**
+	//（否则下游会收到两个 finish_reason / 两段内容）。
+	if n := strings.Count(body, `"finish_reason":"stop"`); n != 1 {
+		t.Errorf("error 终态 chunk 应恰好 1 个（上游随后的 done 不得再写 chunk），got %d: %q", n, body)
 	}
 }
 

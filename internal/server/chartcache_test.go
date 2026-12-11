@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 )
 
 func writeDetailDay(t *testing.T, dir, day string, rows ...string) {
@@ -51,7 +52,7 @@ func fetchSummary(t *testing.T, dir, day string) *dailySum {
 func TestDailySummaryIncremental(t *testing.T) {
 	dir := t.TempDir()
 	h := &Handler{cfg: Config{DataDir: dir}}
-	day := "2026-10-18"
+	day := time.Now().Format("2006-01-02")
 	writeDetailDay(t, dir, day, row("u1", "ok", 100), row("u2", "error", 50), row("u1", "ok", 300))
 
 	got := h.chartDailyCalls()
@@ -88,7 +89,7 @@ func TestDailySummaryIncremental(t *testing.T) {
 func TestDailySummaryRescanOnShrink(t *testing.T) {
 	dir := t.TempDir()
 	h := &Handler{cfg: Config{DataDir: dir}}
-	day := "2026-10-18"
+	day := time.Now().Format("2006-01-02")
 	writeDetailDay(t, dir, day, row("u1", "ok", 10), row("u2", "ok", 20))
 	h.chartDailyCalls()
 	// 模拟裁剪：只剩第一行
@@ -108,7 +109,7 @@ func TestDailySummaryRescanOnShrink(t *testing.T) {
 func TestDailySummaryKeepsHistoryWhenFileGone(t *testing.T) {
 	dir := t.TempDir()
 	h := &Handler{cfg: Config{DataDir: dir}}
-	day := "2026-10-17"
+	day := time.Now().AddDate(0, 0, -1).Format("2006-01-02")
 	writeDetailDay(t, dir, day, row("u1", "ok", 11), row("u2", "error", 5))
 	h.chartDailyCalls()
 	if err := os.Remove(filepath.Join(dir, "call-details", "call-details-"+day+".jsonl")); err != nil {
@@ -133,7 +134,7 @@ func TestDailySummaryKeepsHistoryWhenFileGone(t *testing.T) {
 func TestDailySummaryPartialLineHeldBack(t *testing.T) {
 	dir := t.TempDir()
 	h := &Handler{cfg: Config{DataDir: dir}}
-	day := "2026-10-18"
+	day := time.Now().Format("2006-01-02")
 	p := filepath.Join(dir, "call-details", "call-details-"+day+".jsonl")
 	_ = os.MkdirAll(filepath.Dir(p), 0o755)
 	first := row("u1", "ok", 33)
@@ -165,7 +166,7 @@ func TestDailySummaryPartialLineHeldBack(t *testing.T) {
 func TestScanDetailChunkSplitsBlocks(t *testing.T) {
 	dir := t.TempDir()
 	h := &Handler{cfg: Config{DataDir: dir}}
-	day := "2026-10-18"
+	day := time.Now().Format("2006-01-02")
 	rows := make([]string, 0, 60)
 	for i := 0; i < 60; i++ {
 		rows = append(rows, row("u1", "ok", int64(100+i)))

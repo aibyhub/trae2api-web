@@ -1,4 +1,4 @@
-// stability_v1_7_4_test.go 2026-12-11 稳定性改造的回归锁。
+// stability_v1_7_5_pool_test.go 2026-12-11 稳定性改造（v1.7.5）的 pool 层回归锁。
 //
 // 背景（2026-12-11 线上排查）：new-api 报
 //
@@ -128,8 +128,46 @@ func TestTerminalErrorCarriesRealReason(t *testing.T) {
 // ---------------------------------------------------------------------------
 
 func TestRotateBudgetExceedsSingleHeaderTimeout(t *testing.T) {
-	if rotateBudget <= 5*time.Minute {
-		t.Fatalf("rotateBudget=%v must exceed a single 300s header timeout, otherwise rotation never runs", rotateBudget)
+	// 2026-12-11：预算体系重新设计后，本断言的口径变了。
+	//
+	// 旧断言：rotateBudget > 5min（因为旧版单次首字节超时是 300s，
+	// 而 rotateBudget 也是 300s → 第一跳烧光预算，轮换形同虚设）。
+	//
+	// 现版（v1.7.5，review 二次/三次复查后）的要求是**四者互相约束**：
+	//   ① headerTimeout(280s) < relayBudget(450s)
+	//      ← 等头超时必须在总预算内
+	//   ② rotateBudget(440s) > headerTimeout(280s)
+	//      ← **关键**：否则首次等头超时(280s)后，下一轮迭代的
+	//        `time.Now().After(rotateDeadline)` 立即成立 → 直接 break
+	//        → 同账号重试根本不会执行（review 二次复查 P0#1）
+	//   ③ relayBudget ≤ 下游 new-api 的 RELAY_TIMEOUT
+	//      ← 否则 new-api 先断连、终态帧送不出去。
+	//      ⚠️ 这条**不再硬编码 400s**：下游墙是可配的（new-api 那边要同步调大），
+	//      由 validateBudgets 用**实际配置**在启动期校验。
+	//   ④ relayBudget - headerTimeout >= 90s
+	//      ← 重试窗口要覆盖实测首字节 p90=92s（review 二次复查 P0#3）
+	//   ⑤ rotateBudget ≤ relayBudget
+	//
+	// 这些由 init() 的 panic 断言在启动期保证，且由 validateBudgets 用
+	// **实际配置值**再校验一次（防 TW2A_TIMEOUT_SECONDS 注入）。
+	if headerTimeout >= relayBudget {
+		t.Fatalf("headerTimeout(%v) must be < relayBudget(%v)", headerTimeout, relayBudget)
+	}
+	if rotateBudget <= headerTimeout {
+		t.Fatalf("rotateBudget(%v) must be > headerTimeout(%v)——否则首次等头超时后"+
+			"轮换预算已耗尽，同账号重试不会执行", rotateBudget, headerTimeout)
+	}
+	if rotateBudget > relayBudget {
+		t.Fatalf("rotateBudget(%v) must be <= relayBudget(%v)", rotateBudget, relayBudget)
+	}
+	// 重试窗口必须覆盖实测首字节 p90(92s)，否则慢首字节的重试会再次失败。
+	if relayBudget-headerTimeout < 90*time.Second {
+		t.Fatalf("retry window relayBudget(%v)-headerTimeout(%v)=%v must be >= 90s (measured p90 first-byte = 92s)",
+			relayBudget, headerTimeout, relayBudget-headerTimeout)
+	}
+	// 总预算必须覆盖实测 duration max=393s（否则正常长流被截断）。
+	if relayBudget < 400*time.Second {
+		t.Fatalf("relayBudget(%v) must cover the measured duration max=393s", relayBudget)
 	}
 }
 

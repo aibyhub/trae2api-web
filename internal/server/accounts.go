@@ -44,8 +44,12 @@ type accountSummary struct {
 	HasAuth     bool   `json:"has_auth"`
 
 	// 出口临时隔离（代理/网络故障），与账号健康无关。
-	TransportDown     bool   `json:"transport_down,omitempty"`
-	TransportReason   string `json:"transport_reason,omitempty"`
+	TransportDown   bool   `json:"transport_down,omitempty"`
+	TransportReason string `json:"transport_reason,omitempty"`
+	// SoftCooling 软冷却（上游 5xx 服务端过载）：仅降优先级，账号仍可用、粘性仍能选中。
+	// 与 Cooling（硬冷却：连续错误/plan 权益不足/限流）区分开（2026-12-11）。
+	SoftCooling       bool   `json:"soft_cooling,omitempty"`
+	SoftReason        string `json:"soft_reason,omitempty"`
 	LastCheckinAt     int64  `json:"last_checkin_at,omitempty"`
 	LastCheckinStatus string `json:"last_checkin_status,omitempty"`
 }
@@ -67,6 +71,8 @@ func (h *Handler) adminAccounts(w http.ResponseWriter, r *http.Request) {
 
 			TransportDown:     s.TransportDown,
 			TransportReason:   s.TransportReason,
+			SoftCooling:       s.SoftCooling,
+			SoftReason:        s.SoftReason,
 			LastCheckinAt:     s.LastCheckinAt,
 			LastCheckinStatus: s.LastCheckinStatus,
 		}

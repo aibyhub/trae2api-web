@@ -456,9 +456,11 @@ function renderAccounts(accts){
     if(a.disabled) badges += badge('禁用(session dead)','b-bad');
     else if(!a.enabled) badges += badge('已停用','b-warn');
     else if(a.cooling) badges += badge('冷却','b-warn');
+    else if(a.soft_cooling) badges += badge('软冷却(上游过载)','b-warn');
     else badges += badge('正常','b-ok');
     if(a.expired_soon) badges += badge('token将过期','b-warn');
     if(a.transport_down) badges += badge('出口异常','b-bad');
+    if(a.soft_reason) badges += badge(a.soft_reason,'b-dim');
     const exp = a.expires_at ? new Date(a.expires_at*1000).toLocaleString() : '-';
     const creditExp = a.credit_expire_at ? new Date(a.credit_expire_at*1000).toLocaleDateString() : '-';
     const toggleChecked = a.enabled && !a.disabled ? 'checked' : '';

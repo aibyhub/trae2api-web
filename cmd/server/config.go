@@ -21,7 +21,18 @@ type Config struct {
 	AdminSessionDays int    `json:"admin_session_days"` // env TW2A_ADMIN_SESSION_DAYS（面板会话天数；0 = 默认 7）
 	AuthDir          string `json:"auth_dir"`           // "./auths"
 	StateFile        string `json:"state_file"`         // "./data/state.json"
-	DefaultModel     string `json:"default_model"`      // "glm-5.2"
+
+	// RelayBudgetSeconds 请求总耗时上限（秒，env TW2A_RELAY_BUDGET_SECONDS）。
+	//
+	// ⚠️ 必须 < 下游 new-api 的 RELAY_TIMEOUT（否则 new-api 先断连、
+	// 终态帧发不出去）。默认 450s：覆盖生产实测 duration max=393s。
+	// 调大本值时**必须同步调大 new-api 的 RELAY_TIMEOUT**。
+	RelayBudgetSeconds int `json:"relay_budget_seconds"`
+	// DownstreamRelayTimeoutSeconds 下游 new-api 的 RELAY_TIMEOUT（秒，
+	// env TW2A_DOWNSTREAM_RELAY_TIMEOUT_SECONDS）。只用于启动期一致性校验。
+	// 0 = 未知（不校验）。
+	DownstreamRelayTimeoutSeconds int    `json:"downstream_relay_timeout_seconds"`
+	DefaultModel                  string `json:"default_model"` // "glm-5.2"
 
 	Prompt struct {
 		Mode string `json:"prompt_mode"` // "demote" = system 恒定固定提示词 + 调用方 system 降级为对话首条 user（默认）；"replace"/"auto"/"trae"/"off"
@@ -47,9 +58,26 @@ type Config struct {
 	} `json:"schedule"`
 
 	Upstream struct {
-		// TimeoutSeconds 上游等待响应头的上限（秒）。2026-11-13 由 120 提到 300：
-		// 1M 上下文在 40% 左右时 Trae 预填经常 >120s，直接撞线导致 121s 失败。
-		TimeoutSeconds int `json:"timeout_seconds"` // 300
+		// TimeoutSeconds 上游等待响应头的上限（秒）。
+		//
+		// 2026-12-11（v1.7.4 → v1.7.5 修正）：默认由 300 改为 150 是**错的**，
+		// 因为当时引用的是**总耗时** p99≈219s（docs/RESEARCH.md §8，2026-10 的
+		// 3859 次统计），不是首字节耗时。拉生产 v1.7.4 的首字节实测
+		// （191 个成功样本）后：
+		//
+		//	first_byte_ms p50=4.6s p90=92s p95=172s p99=275s max=290s
+		//	duration_ms  p50=8.2s p90=79s p95=122s p99=246s max=393s
+		//
+		// → 150s 会把 **p95 以上的成功请求（约 5~10%）全部误杀**；
+		// → 历史上那「152 次 timeout awaiting response headers」正是 120s 阈值
+		//   误杀「慢但会成」的记录。
+		// 故取 280s：覆盖实测 p99(275s) 全覆盖、max(290s) 的 96%，
+		// 只把真正的「已死」（首字节 >280s）当超时。
+		//
+		// 必须与 handler 的总预算（relayBudget 360s）自洽：首次尝试 280s
+		// + 重试配额 60s = 340s < 360s。
+		// handler 启动期会拿**本值**校验，不合法直接拒绝启动（见 server.validateBudgets）。
+		TimeoutSeconds int `json:"timeout_seconds"` // 280
 		// StreamIdleTimeoutSeconds 上游 SSE 流「读空闲看门狗」：连续 N 秒读不到
 		// 任何新字节 → 主动断流按错误终态（2026-10-22：流内冻结实拍 44 分钟）。
 		// 0 = 默认 120；大 context 正常预填 ≤30s 出首事件，不误杀。
@@ -99,7 +127,7 @@ func Default() *Config {
 	// demote/replace 保留为可选模式（简单工具类调用方可用）。
 	c.Prompt.Mode = "auto"
 	c.SanitizeFingerprints = true
-	c.Upstream.TimeoutSeconds = 300
+	c.Upstream.TimeoutSeconds = 280
 	c.LogRetentionDays = 90
 	c.CallRetentionMB = 1536
 	c.MaxBodyMB = 48
@@ -235,6 +263,20 @@ func applyEnv(c *Config) {
 			c.Upstream.TimeoutSeconds = n
 		}
 	}
+	// 请求总预算（秒）。必须 < 下游 new-api 的 RELAY_TIMEOUT。
+	// 0 = 用代码默认（450s，覆盖实测 duration max=393s）。
+	if v := os.Getenv("TW2A_RELAY_BUDGET_SECONDS"); v != "" {
+		if n, err := strconv.Atoi(v); err == nil && n > 0 {
+			c.RelayBudgetSeconds = n
+		}
+	}
+	// 下游 new-api 的 RELAY_TIMEOUT（秒）——只用于**启动期一致性校验**。
+	// 0 = 未知（不校验，但会在启动日志里告警）。
+	if v := os.Getenv("TW2A_DOWNSTREAM_RELAY_TIMEOUT_SECONDS"); v != "" {
+		if n, err := strconv.Atoi(v); err == nil && n > 0 {
+			c.DownstreamRelayTimeoutSeconds = n
+		}
+	}
 	if v := os.Getenv("TW2A_STREAM_IDLE_SECONDS"); v != "" {
 		if n, err := strconv.Atoi(v); err == nil && n > 0 {
 			c.Upstream.StreamIdleTimeoutSeconds = n
@@ -257,7 +299,7 @@ func (c *Config) normalize() error {
 		c.Cooldown.ErrThresh = 3
 	}
 	if c.Upstream.TimeoutSeconds <= 0 {
-		c.Upstream.TimeoutSeconds = 300
+		c.Upstream.TimeoutSeconds = 280
 	}
 	if c.Upstream.StreamIdleTimeoutSeconds <= 0 {
 		c.Upstream.StreamIdleTimeoutSeconds = 120

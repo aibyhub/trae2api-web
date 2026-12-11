@@ -50,16 +50,39 @@ type SOLOEvent struct {
 type SOLOStreamError struct {
 	Code int64
 	Msg  string
+	// TerminalWritten = 上游错误帧的终态已由本层写入（error 对象 + [DONE]）。
+	// 调用方据此**不再重复写**终态，否则下游会收到两个 [DONE] 和两帧错误
+	// （2026-12-11 实测：solos 上游 error 事件 + handler 终态 → 重复）。
+	TerminalWritten bool
+	// RateLimit 限流信息（仅 4011/4008 时非零）：从 HTTP 响应头 Retry-After
+	// 与 body 解析出的恢复时长 / 每日重置时刻。
+	//
+	// 为什么需要它：流内 event:error 是 **HTTP 200**（不是 4xx），
+	// 走不到 handler 里 `status >= 400` 的限流分支；若不把它带到 handler，
+	// 4011（频率超限）/4008（配额耗尽）就只会走 NoteError（连续 3 次才冷却），
+	// 限流账号仍会被粘性选中继续打（2026-12-11 review P0#3）。
+	RateLimit RateLimitInfo
 }
 
 func (e *SOLOStreamError) Error() string {
 	return fmt.Sprintf("solo error code=%d msg=%s", e.Code, e.Msg)
 }
 
-// Kind 将 SSE 流内错误分类。1005 → ErrPlanLimit；其余归 ErrClient。
+// Kind 将 SSE 流内错误分类。
+//
+// 2026-12-11（review P0#3）：之前只认 1005 → ErrPlanLimit，其余一律 ErrClient，
+// 导致 **4011（频率超限）/4008（配额耗尽）** 这两类限流在 HTTP 200 的流内错误里
+// 无法被识别为限流 → 账号不会被硬冷却。
+//   - 4011 → ErrSoftRate（按上游给的时长冷却）
+//   - 4008 → ErrQuotaExhausted（等每日重置）
 func (e *SOLOStreamError) Kind() ErrKind {
-	if e.Code == 1005 {
+	switch e.Code {
+	case 1005:
 		return ErrPlanLimit
+	case 4011:
+		return ErrSoftRate
+	case 4008:
+		return ErrQuotaExhausted
 	}
 	return ErrClient
 }
@@ -445,12 +468,18 @@ func streamOpts(w http.ResponseWriter, r io.Reader, model string, onErr func(*SO
 					onErr(se)
 				}
 				msg := fmt.Sprintf("solo error code=%d msg=%s", ev.ErrorCode, ev.ErrorMessage)
-				if _, err := io.WriteString(w, "event: error\n"+"data: "+jsonEscape(msg)+"\n\n"); err != nil {
+				// 终态帧格式与 handler 层完全一致（方案 B）：
+				//   帧1 标准 chunk（错误文本放 delta.content + finish_reason=stop）
+				//       → new-api 能正常解析、客户端必定看见错误；
+				//   帧2 OpenAI error 对象；
+				//   末帧 [DONE]。
+				// 之前这里写的是裸字符串帧 + event: error 行 → 下游 unmarshal 失败。
+				// 抽成公共函数避免两处实现漂移。
+				if err := WriteSSETerminal(w, fl, msg, model, fmt.Sprintf("%d", ev.ErrorCode)); err != nil {
 					return err
 				}
-				if err := writeDONE(); err != nil {
-					return err
-				}
+				// 标记终态已写：调用方不得再写一帧错误 + [DONE]（否则下游收到重复终态）。
+				se.TerminalWritten = true
 				return nil
 			}
 		}
@@ -460,9 +489,4 @@ func streamOpts(w http.ResponseWriter, r io.Reader, model string, onErr func(*SO
 	}
 	// 幂等兜底：上游无 done/error 即中断（循环仅在 EOF 到达此处）仍写 [DONE]。
 	return writeDONE()
-}
-
-func jsonEscape(s string) string {
-	raw, _ := json.Marshal(s)
-	return string(raw)
 }

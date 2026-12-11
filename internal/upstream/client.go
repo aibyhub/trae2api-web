@@ -27,13 +27,14 @@ import (
 type ErrKind int
 
 const (
-	ErrNone        ErrKind = iota // 成功
-	ErrPlanLimit                  // 1005 + plan → 权益不足（硬冷却 12h）
-	ErrSoftRate                   // 429 → 短冷却 60s
-	ErrSessionDead                // 401 + Cloud-IDE-JWT 失效 → 禁用
-	ErrNotFound                   // 404 → 短冷却 60s 不累计 errCount
-	ErrServer                     // 5xx
-	ErrClient                     // 其他 4xx
+	ErrNone           ErrKind = iota // 成功
+	ErrPlanLimit                     // 1005 + plan → 权益不足（硬冷却 12h）
+	ErrSoftRate                      // 429 / 4011 频率超限 → 按上游给的限流时长冷却
+	ErrQuotaExhausted                // 4008 配额耗尽 → 等每日重置（长冷却）
+	ErrSessionDead                   // 401 + Cloud-IDE-JWT 失效 → 禁用
+	ErrNotFound                      // 404 → 短冷却 不累计 errCount
+	ErrServer                        // 5xx（服务端过载，非账号问题）
+	ErrClient                        // 其他 4xx
 )
 
 func (k ErrKind) String() string {
@@ -42,6 +43,8 @@ func (k ErrKind) String() string {
 		return "plan_limit"
 	case ErrSoftRate:
 		return "soft_rate"
+	case ErrQuotaExhausted:
+		return "quota_exhausted"
 	case ErrSessionDead:
 		return "session_dead"
 	case ErrNotFound:
@@ -60,10 +63,24 @@ type Error struct {
 	Kind   ErrKind
 	Status int
 	Msg    string
+	// RetryAfterSec 上游告知的**限流恢复等待秒数**（2026-12-11 新增）。
+	// 来源优先级：HTTP Retry-After 响应头 > body 里的 retry_after/reset 字段 > 0(未知)。
+	// 0 = 上游没给（调用方用默认时长）。
+	RetryAfterSec int
+	// ResetAtUnixSec 配额型限流（4008）的**绝对重置时刻**（unix 秒）。
+	// 上游每日重置时给出；0 = 未知（调用方按默认长冷却）。
+	ResetAtUnixSec int64
 }
 
 func (e *Error) Error() string {
-	return fmt.Sprintf("upstream %s (http %d): %s", e.Kind, e.Status, e.Msg)
+	s := fmt.Sprintf("upstream %s (http %d): %s", e.Kind, e.Status, e.Msg)
+	if e.RetryAfterSec > 0 {
+		s += fmt.Sprintf(" [retry_after=%ds]", e.RetryAfterSec)
+	}
+	if e.ResetAtUnixSec > 0 {
+		s += fmt.Sprintf(" [reset_at=%d]", e.ResetAtUnixSec)
+	}
+	return s
 }
 
 var sessionDeadMarkers = []string{"login", "token 失效", "token invalid", "session", "unauthorized", "401"}
@@ -77,6 +94,23 @@ func Classify(status int, body string) ErrKind {
 	if strings.Contains(body, `"code":1005`) ||
 		(len(body) <= 1024 && strings.Contains(body, "1005") && strings.Contains(lower, "plan")) {
 		return ErrPlanLimit
+	}
+	// 4011（频率超限）/ 4008（配额耗尽）——**优先于 status 判断**。
+	//
+	// 2026-12-11（review P0#3）：上游可能用 **HTTP 200** 携带业务错误码
+	// （SOLO 流内 event:error 就是这个形态）。之前 Classify 只看 status，
+	// 于是 200 + code=4011/4008 被当成 ErrNone → **不触发任何冷却** →
+	// 限流账号继续被粘性选中打。且 body 里的 code 字段也可能出现在
+	// 429/5xx 的错误体里，所以放在 status 分支之前统一处理。
+	if code := extractBizCode(body); code != 0 {
+		switch code {
+		case 4011:
+			return ErrSoftRate
+		case 4008:
+			return ErrQuotaExhausted
+		case 1005:
+			return ErrPlanLimit
+		}
 	}
 	// session 失效
 	if status == http.StatusUnauthorized {
@@ -635,9 +669,16 @@ func normalizeExpiresAt(v int64) int64 {
 // ctx 贯穿上游请求：下游客户端断开（r.Context() 取消）→ 上游请求同步终止——
 // 计费型网关的「取消即止损」，非流式聚合路径不再陪跑完整生成（2026-10-25 修复）。
 func (c *Client) ChatStream(ctx context.Context, a *auth.Auth, body []byte) (rc io.ReadCloser, status int, respBody []byte, err error) {
+	rc, status, respBody, err, _ = c.ChatStreamWithRateLimit(ctx, a, body)
+	return rc, status, respBody, err
+}
+
+// ChatStreamWithRateLimit 与 ChatStream 相同，额外返回限流解析信息
+// （Retry-After 头 / 业务码 / 应冷却时长），供 handler 决定账号冷却策略。
+func (c *Client) ChatStreamWithRateLimit(ctx context.Context, a *auth.Auth, body []byte) (rc io.ReadCloser, status int, respBody []byte, err error, rl RateLimitInfo) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.agentBase()+EpChat, bytes.NewReader(PrepareBody(body)))
 	if err != nil {
-		return nil, 0, nil, err
+		return nil, 0, nil, err, RateLimitInfo{}
 	}
 	SOLOHeaders(req, a, true)
 	// 用专用流客户端（无总超时），避免长 SSE 流被 HTTP.Timeout 截断；走账号代理出口。
@@ -654,18 +695,46 @@ func (c *Client) ChatStream(ctx context.Context, a *auth.Auth, body []byte) (rc 
 		} else {
 			log.Printf("chat_stream uid=%s: transport error: %v", a.UID, err)
 		}
-		return nil, 0, nil, err
+		return nil, 0, nil, err, RateLimitInfo{}
 	}
+	// Retry-After 即使在 200 响应里也可能有意义（部分网关会把限流信息放头上）。
+	// 先取出来，流内 event:error（4011/4008，HTTP 200）也要用它算冷却时长。
+	retryAfter := resp.Header.Get("Retry-After")
 	if resp.StatusCode >= 400 {
 		raw, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
 		resp.Body.Close()
 		kind := Classify(resp.StatusCode, string(raw))
-		log.Printf("chat_stream uid=%s: upstream %d %s body=%s",
-			a.UID, resp.StatusCode, kind, truncate(string(raw), 200))
-		return nil, resp.StatusCode, raw, nil
+		// 限流时长解析（2026-12-11）：429 / 4011 / 4008。
+		// 先把 Retry-After 头与业务码解析结果挂到 *Error 上（调用方据此决定冷却时长），
+		// 这里不直接改 kind（分类语义不变，只补信息）。
+		rl = ResolveRateLimit(resp.StatusCode, retryAfter, string(raw), time.Now())
+		log.Printf("chat_stream uid=%s: upstream %d %s body=%s%s",
+			a.UID, resp.StatusCode, kind, truncate(string(raw), 200), formatRateLimit(rl))
+		return nil, resp.StatusCode, raw, nil, rl
 	}
-	return resp.Body, resp.StatusCode, nil, nil
+	// HTTP 200：流内可能带业务错误（event:error code=4011/4008）。
+	// 这里先按 body 解析一次限流信息备用（真正的判断在流解析时）。
+	rl = ResolveRateLimit(resp.StatusCode, retryAfter, "", time.Now())
+	return resp.Body, resp.StatusCode, nil, nil, rl
 }
+
+// formatRateLimit 把限流解析结果渲染成日志后缀（可读性）。
+func formatRateLimit(info RateLimitInfo) string {
+	if info.RetrySec == 0 && info.ResetAtUnixSec == 0 && !info.QuotaExhausted {
+		return ""
+	}
+	return fmt.Sprintf(" [retry_after=%ds cooldown=%ds quota_exhausted=%v]",
+		info.RetrySec, info.CooldownSec, info.QuotaExhausted)
+}
+
+// RateLimitFor 供 handler 调用：根据上游响应解析限流信息。
+// 独立函数便于 handler 复用与单测（不依赖 ChatStream 内部细节）。
+func RateLimitFor(status int, headerRetryAfter, body string, now time.Time) RateLimitInfo {
+	return ResolveRateLimit(status, headerRetryAfter, body, now)
+}
+
+// BizCode 提取上游业务码（1005/4008/4011/1001…）；大报文不提取。
+func BizCode(body string) int64 { return extractBizCode(body) }
 
 // ModelInfo 动态模型信息。
 type ModelInfo struct {

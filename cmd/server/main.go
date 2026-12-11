@@ -119,6 +119,17 @@ func main() {
 		MaxBodyMB:        cfg.MaxBodyMB,        // 聊天请求体上限（默认 48MB）
 
 		StreamIdleTimeout: time.Duration(cfg.Upstream.StreamIdleTimeoutSeconds) * time.Second, // 流内空闲看门狗（默认 120s）
+
+		// 实际生效的上游首字节超时（与 upstream.Client.HeaderTimeout 同源）。
+		// 注入它是为了让 handler 在**启动期**校验预算体系（2026-12-11 review P1#2）：
+		// 若 TW2A_TIMEOUT_SECONDS 被注成 300s，handler 会直接拒绝启动，
+		// 而不是带病上线（单次烧光 360s 预算 → 终态帧送不出去）。
+		HeaderTimeout: time.Duration(cfg.Upstream.TimeoutSeconds) * time.Second,
+
+		// 请求总预算 + 下游 new-api 的墙（跨进程耦合）。
+		// 两者不匹配时 handler **拒绝启动**（否则 new-api 先断连、终态帧送不出去）。
+		RelayBudget:            time.Duration(cfg.RelayBudgetSeconds) * time.Second,
+		DownstreamRelayTimeout: time.Duration(cfg.DownstreamRelayTimeoutSeconds) * time.Second,
 	})
 
 	// 启动后异步自检代理池：出口 IP / 延迟 / 状态写回 data/proxies.json，面板直接可见。

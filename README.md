@@ -129,39 +129,125 @@ go build -o trae2api-web ./cmd/server
   提示词缓存跨轮命中。2026-11-13 复盘：Trae 通道 65% 的连续调用在换号，`cache_read` 全为 0，
   400K+ 上下文每轮全量预填，是 121s 首字节超时的主要来源（WB 粘性 91%，p90 仅 11-15s）。
   （v1.7.4：粘性窗口 30min → 4h；且**仅软冷却**的账号仍可被粘性选中，见下。）
-- **首字节超时默认 300s**：`TW2A_TIMEOUT_SECONDS` 现在对**直连和代理账号同时生效**
-  （此前代理路径重建 transport 时写死 120s，配置被静默忽略）。该值只限制「等响应头」，
-  不限制流式响应总时长。
+- **首字节超时默认 280s**：`TW2A_TIMEOUT_SECONDS` 现在对**直连和代理账号同时生效**
+  （此前代理路径重建 transport 时写死 120s，配置被静默忽略）。该值只限制「等响应头」
+  （`Transport.ResponseHeaderTimeout`），**不限制拿到响应头之后的流式响应总时长**。
+  （v1.7.4 一度改成 150s，v1.7.5 改回 280s——150s 引用的是**总耗时** p99 而不是
+  首字节耗时，会误杀 p95 以上的成功请求；详见下节「预算与超时」的生产实测数据。）
 - **首字节超时不再隔离出口**：等待响应头超时说明连接已建立、上游正在预填，属于「上游慢」
   而非「出口坏」；仍落错误账，但不把账号移出选号池，避免超时风暴导致全部账号不可用。
   连接被拒、TLS 握手失败等真正的出口故障仍按 5 分钟隔离处理。
 
-### 上游过载与流式终态（v1.7.4 起）
+### 上游过载与流式终态（v1.7.5 起）
 
 针对 2026-12-11 线上「new-api 报 `json: cannot unmarshal string into Go value of type
-dto.ChatCompletionsStreamResponse`」的完整修复（根源在本项目，new-api 侧不改）：
+dto.ChatCompletionsStreamResponse`」的完整修复（根源在本项目，new-api 侧**不改**）：
 
-- **终态帧不再发裸字符串**：SSE 终态只发**一帧** OpenAI 错误对象
-  `data: {"error":{"code":...,"message":...,"type":"api_error"}}` + `data: [DONE]`。
+- **终态帧不再发裸字符串**：SSE 终态发**两帧**：
+  1. 一个**标准 `chat.completion.chunk`**，错误信息放 `delta.content`、`finish_reason` 置 `stop`；
+  2. 一个 OpenAI **error 对象**；
+  3. 末帧 `data: [DONE]`（**唯一**，不重复）。
   原因：下游 new-api 的流扫描器对每行 `data:` 无条件反序列化进
   `dto.ChatCompletionsStreamResponse`（该结构体**无 error 字段**），
-  裸字符串必然解析失败并把真实原因（上游 504 / 首字节超时）掩盖成二次错误。
-  现在错误对象能正常解析并**原样透传给客户端**，失败原因不再失真。
-- **上游 5xx 不再惩罚账号**：上游前置 CDN（volc-dcdn）在繁忙时返回 504 HTML 错误页，
-  这是**服务端过载**而非账号问题。旧实现走 `NoteError`（连续 3 次 → 账号硬冷却 10min），
-  会形成正反馈：504 → 账号冷却 → 粘性断链 → 换号 → 提示词缓存全冷 → 预填更慢
-  → 更容易再 504。现改为**软冷却**（仅降优先级，粘性保留、缓存保住）。
-- **软冷却与硬冷却分离**：新增 `softUntil`/`softReason`。软冷却（429/404/上游 5xx）
-  只表示「暂时不优先选它」，**账号仍可用、粘性仍能选中**；硬冷却（连续错误/plan 权益不足）
-  才真正排除。面板可分别看到 `cooling` 与 `soft_cooling`。
-- **轮换预算修正**：旧版 `rotateBudget`(5min) == 单次首字节超时(300s)，第一跳就烧光预算，
-  `MaxRotate=3` 形同虚设。现改为 12min（单次超时的 2.5 倍），轮换真正生效。
-- **首字节超时同账号重试**：换号 = 缓存冷 = 更慢（负作用），故首字节超时优先对**同一账号**
-  重试 1 次（保 Trae 提示词缓存），仍不行才换号。
+  裸字符串必然解析失败并把真实原因掩盖成二次错误；而 error 对象虽能解析，
+  new-api **不认它是错误**（只看 choices），会把失败记成「空回复成功」。
+  加一帧标准 chunk 后：new-api 正常解析、客户端**必定看到错误文字**、
+  `finish_reason` 非空 → new-api 标记为已完成，状态自洽。
+- **上游 5xx 不再惩罚账号**：上游前置 CDN（volc-dcdn）繁忙时返回 504 HTML 错误页，
+  这是**服务端过载**而非账号问题。5xx 走软冷却（仅降优先级）+ **同账号重试**
+  （换号 = Trae 提示词缓存冷 = 预填更慢，是负作用）。
+  注意：重试前必须 `delete(tried, uid)`，否则 `tried` 会先把该账号排除，
+  单账号池将直接 503。
+- **限流（429 / 4011 / 4008）视同不可用**：按上游告知的恢复时长**硬冷却**，
+  不到时间不得使用（含会话粘性）。时长解析自 `Retry-After` 响应头
+  或 body 里的 `retry_after` / `reset_at` 等字段；解析不出用兜底 **1 分钟**；
+  4008（配额耗尽）等每日重置。
+  **4011/4008 在 SOLO 里是 HTTP 200 + `event:error`**（不是 4xx），所以除了
+  `status >= 400` 分支，流内错误也要走限流分类并硬冷却账号——否则限流账号
+  仍会被粘性选中继续打（形成正反馈）。
+- **软冷却与硬冷却分离**：新增 `softUntil`/`softReason`。软冷却（上游 5xx）只降优先级，
+  **账号仍可用、粘性仍能选中**；硬冷却（连续错误/plan 权益不足/**限流**）才真正排除。
+  面板可分别看到 `cooling` 与 `soft_cooling`。
+- **预算与超时（v1.7.5 按生产实测修正）**：
+
+  | 项 | 值 | 作用范围 | 依据 |
+  |---|---|---|---|
+  | 等响应头超时 | 280s | **只管等响应头** | 实测首字节 p99=275s / max=290s |
+  | 总预算 relayBudget | 450s | **整个请求（含 body 读取）** | 实测 duration max=393s |
+  | 轮换预算 rotateBudget | 440s | 等首字节阶段的轮换 | 必须 > 等头超时（见下） |
+
+  - **两个超时的语义必须分开**：
+    ① **等响应头**由 `Transport.ResponseHeaderTimeout` 管（= `TW2A_TIMEOUT_SECONDS`），
+    只管等第一个响应头；② **整体请求**（含 body 读取）由 attempt ctx 管，上界 = 总预算。
+    之前把 ① 直接当作 ② 的 ctx 上限（`min(剩余预算, 280s)`），导致
+    **duration=393s 的正常长流被 280s 拦腰截断**（而本文档写的是「不限制流式响应总时长」——
+    实现与文档不符）。
+  - **`rotateBudget` 必须 > 等头超时**：`rotateBudget <= headerTimeout` 时，
+    首次等头超时后下一轮迭代的 `time.Now().After(rotateDeadline)` 立即成立 → 直接 break
+    → **同账号重试根本不会执行**（该分支形同虚设）。
+    现在 440s > 280s，重试能跑；且 440s ≤ 450s 总预算。
+  - **重试窗口 = 总预算 − 等头超时 = 170s**，覆盖实测首字节 **p90=92s**
+    （之前统一给 60s → 慢首字节的重试会**再次失败**）。
+  - **为何等头是 280s 而不是 150s**：v1.7.4 一度改成 150s，理由写的是「上游成功请求
+    p99≈219s」——但那是**总耗时**（2026-10 的 3859 次统计），不是首字节耗时。
+    2026-12-11 拉生产 v1.7.4 的**首字节实测**（191 个成功样本）：
+    `first_byte_ms p50=4.6s p90=92s p95=172s p99=275s max=290s`、
+    `duration_ms p50=8.2s p90=79s p95=122s p99=246s max=393s`。
+    150s 会把 **p95 以上的成功请求（约 5~10%）全部误杀**；历史上那
+    「152 次 `timeout awaiting response headers`」正是 120s 阈值误杀「慢但会成」的记录。
+  - **总预算 450s 覆盖实测 duration max=393s**（并留 57s 余量）。
+
+  #### ⚠️ 跨进程耦合：必须同步调大 new-api 的 `RELAY_TIMEOUT`
+
+  trae2api 的总预算必须 **< 下游 new-api 的 `RELAY_TIMEOUT`**，否则 **new-api 先断连、
+  终态帧送不出去**——症状极难排查（上游日志一切正常，客户端只看到连接被切断）。
+
+  已核对 new-api 源码（`projects/new-api`）：
+  - `RELAY_TIMEOUT` → `service/http_client.go:129` `client.Timeout`（`http.Client.Timeout`），
+    **覆盖整个响应读取（含流式）**。new-api 自己的注释也写明：
+    「http.Client.Timeout, which covers the whole response read and therefore
+    breaks legitimate long streaming calls」。
+  - `STREAMING_TIMEOUT` → `relay/helper/stream_scanner.go:88` 是**流内空闲看门狗**
+    （每收到任意一行就 `ticker.Reset`），**不是总时长限制**。
+    trae2api 每 5s 发 `: ping` 心跳，所以它不会误杀，**无需调整**。
+
+  当前生产 new-api：`RELAY_TIMEOUT=400` / `STREAMING_TIMEOUT=600`
+  → **400s 小于本项目 450s 的总预算**，上线本版本前**必须**先把 new-api 调大：
+
+  ```yaml
+  # new-api 的 compose（1Panel 环境变量）
+  RELAY_TIMEOUT: "600"        # 原来 400 → 必须 > trae2api 的 450s 总预算
+  STREAMING_TIMEOUT: "600"    # 流内空闲看门狗，不用改
+  ```
+
+  为避免「调了一边忘了另一边」，本项目支持：
+
+  | 环境变量 | 作用 | 默认 |
+  |---|---|---|
+  | `TW2A_TIMEOUT_SECONDS` | 等响应头超时（秒） | 280 |
+  | `TW2A_RELAY_BUDGET_SECONDS` | 请求总预算（秒） | 450 |
+  | `TW2A_DOWNSTREAM_RELAY_TIMEOUT_SECONDS` | **下游 new-api 的 `RELAY_TIMEOUT`（秒）**，仅用于启动期一致性校验 | 0（不校验） |
+
+  配上第三个变量后，启动期会**硬校验**总预算 < 下游墙，不满足直接**拒绝启动**
+  （而不是带病上线、下游静默断连）。
+  - **启动期用实际配置校验**：所有预算值都可被环境变量覆盖，
+    所以 `NewHandler` 会拿**实际值**再校验一遍（`validateBudgets`）。
+  - 未配下游墙时（=0）不拦启动，但启动日志会告警提示。
+
+
+- **attempt ctx 的取消时机**：Go 的 request context 控制**整个 body 生命周期**。
+  拿到上游响应体后**不能**立刻 cancel（否则真实上游流在首块缓冲后报
+  `context canceled`，客户端一个 token 都收不到）——必须等 body 读完（流式
+  `StreamWithHooks` / 非流式 `Aggregate` 都是同步消费）再取消。
+  另：ctx 在**等响应头阶段**超时也算「等头超时」（可重试、**不**隔离出口）；
+  在**读 body 阶段**超时则报 `relay_budget_exhausted`（总预算耗尽）。
+- **非流式也纳入总预算**：此前非流式路径无预算约束、会无限轮换。
 - **粘性窗口 30min → 4h**：一个工作日的 agent 会话基本全程命中同一账号。
-- **可观测性新增三个字段**：`terminal_reason`（header_timeout / upstream_5xx / client_gone /
-  idle_kill / stream_error / rotate_exhausted / ok）、`first_byte_ms`（首字节耗时）、
-  `attempts`（尝试账号数）。不再只能靠 error 文本反推故障类型。
+- **可观测性**：`terminal_reason`（header_timeout / upstream_5xx / rate_limited /
+  plan_limit / upstream_business_error / client_gone / idle_kill / stream_error /
+  rotate_exhausted / relay_budget_exhausted / no_account / ok）、
+  `first_byte_ms`（首字节耗时）、`attempts`（尝试账号数）。
+  **一次请求只写一行 usage**（中间态的瞬时故障合并进最终那一行，不丢可观测性）。
 
 ### 选号均衡与流式守护（v1.4.0 起）
 

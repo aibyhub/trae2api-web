@@ -26,31 +26,201 @@ import (
 // 流式守护参数：
 //   - heartbeatInterval：上游静默期间向客户端发 SSE 注释心跳的间隔（防中间代理/
 //     客户端读超时）。注释行不进入 JSON 事件流，OpenAI 兼容 SDK 一律忽略。
-//   - rotateBudget：流式请求「等上游首字节」阶段的总预算——预算内允许逐号轮换，
+//   - rotateBudget：流式请求「等上游首字节」阶段的轮换预算——预算内允许逐号轮换，
 //     超出直接给流内 error 终态（历史上慢首字节集中爆发时曾出现逐号 ×120s 的
 //     无限串行悬挂，客户端全程无字节）。
 //
-// 预算与单次首字节超时的关系（2026-12-11 修正）：
-// 上游单次首字节超时 = cfg.Upstream.TimeoutSeconds（默认 300s）。旧版把
-// rotateBudget 也设成 5min，导致**第一跳就把预算烧光**：单次等满 300s 后，
+// 预算与单次首字节超时的关系（2026-12-11 修正，review 指出）：
+// 上游单次首字节超时 = cfg.Upstream.TimeoutSeconds。旧版把 rotateBudget 也设成
+// 5min，与单次超时(300s)相等 → **第一跳就把预算烧光**：单次等满 300s 后，
 // 循环进入下一轮时 `time.Now().After(rotateDeadline)` 已成立 → 直接 break，
-// MaxRotate=3 形同虚设，「逐号轮换」在这类慢首字节场景根本没机会执行，
-// 表现为一律 300s 后 all accounts unavailable。
+// MaxRotate=3 形同虚设，「逐号轮换」根本没机会执行。
+// 后把预算提到 12min，又与下游 new-api 的 RELAY_TIMEOUT=400s（http.Client.Timeout，
+// 覆盖整个响应读取）冲突——最坏 900s 会被下游 400s 硬断，终态帧根本发不出去。
 //
-// 现把预算设为**单次超时的 2.5 倍**（12min > 2×300s），保证：
-//   - 至少能真正换号 1~2 次（换号对「真死出口」有效）；
-//   - 换号仍不够时，客户端也能拿到明确终态而不是悬挂。
+// 现改为一套**互相约束**的预算：
+//
+//	等响应头超时 280s（Transport 层，只管等头）
+//	→  总预算 375s（含 body 读取）
+//	→  始终 < new-api RELAY_TIMEOUT(400s)，终态帧一定送得出去。
+//
+// 为何单次是 280s（2026-12-11 review 后的实测修正）：
+// 上一版拍脑袋定 150s，理由是「上游成功请求 p99≈219s」。**这是错的**：
+//   - p99≈219s 是**总耗时**（docs/RESEARCH.md §8，2026-10 的 3859 次统计），
+//     不是首字节耗时；两者不能混用；
+//   - 2026-12-11 拉生产 v1.7.4 的**首字节实测**（191 个成功样本）：
+//     first_byte_ms p50=4.6s p90=92s p95=172s **p99=275s max=290s**
+//     duration_ms  p50=8.2s p90=79s p95=122s p99=246s max=393s
+//     → 150s 会把 **p95 以上的成功请求（约 5~10%）全部误杀**；
+//     → 而 2026-10 历史上那「152 次 timeout awaiting response headers」
+//     正是 120s 阈值误杀「慢但会成」的记录。
+//
+// 所以等头超时取 280s：覆盖实测 max(290s) 的 96%、p99(275s) 全覆盖。
+//
+// ⚠️ 两个超时的语义必须分开（2026-12-11 review 二次复查 P0#1/#2）：
+//
+//	① 等响应头超时 = 280s → 由 Transport.ResponseHeaderTimeout 控制
+//	   （= TW2A_TIMEOUT_SECONDS），**只管等第一个响应头**。
+//	② 整体请求预算 = 375s → 由 attempt ctx deadline 控制，**管整个 body 读取**。
+//
+// 之前把 ① 直接当作 ② 的 ctx 超时（attemptQuota=280s），导致两个 bug：
+//   - 一个 duration=393s 的正常长流被 280s 拦腰截断
+//     （而 README 写着「不限制流式响应总时长」—— 实现与文档不符）；
+//   - rotateBudget(240s) < headerTimeout(280s) → 首次等头超时后，
+//     下一轮迭代的 `time.Now().After(rotateDeadline)` 立即成立 → 直接 break
+//     → **同账号重试根本不会执行**（该分支形同虚设）。
 //
 // 注意：换号本身对「慢首字节」是负作用（换号 = Trae 提示词缓存冷 = 更慢），
 // 所以首字节超时优先走 sticky 同号重试（见 handler 首字节超时分支），
 // 轮换只作为出口真死时的兜底。
+//
+// ⚠️ 实际生效的首字节超时 = cfg.Upstream.TimeoutSeconds（可被环境变量覆盖），
+// 而**不是**下面的编译期常量。所以 NewHandler 必须做**运行期**校验
+// （见 validateBudgets），否则线上注入了 300s 就会让这套预算失效。
 const (
 	heartbeatInterval = 5 * time.Second
-	rotateBudget      = 12 * time.Minute
+	// headerTimeout：上游**等响应头**超时的**参考值**。
+	// 实际值由 cmd/server/config.go 的 Upstream.TimeoutSeconds（默认 280s）控制，
+	// 经 main.go 注入 upstream.Client.HeaderTimeout → Transport.ResponseHeaderTimeout。
+	// 该超时**只管等第一个响应头**，不限制拿到头之后的流式响应总时长。
+	headerTimeout = 280 * time.Second
+	// relayBudget：一个请求允许的总耗时上限（含所有尝试、含 body 读取）。
+	//
+	// 取值依据（2026-12-11 review 三次复查）：生产实测 duration p99=246s /
+	// **max=393s**。旧值 375s 会把最慢的那批（393s）截断 18s；
+	// 现取 450s：完整覆盖实测 max，并留 57s 余量。
+	//
+	// ⚠️ 跨进程耦合：relayBudget 必须 < 下游 new-api 的 RELAY_TIMEOUT，
+	// 否则 new-api 先断连、终态帧送不出去。new-api 的墙当前是 400s，
+	// **需要同步调大**（见 Config.DownstreamRelayTimeout 与 README）。
+	// 两者的大小关系由 validateBudgets 在**启动期**用实际配置校验。
+	relayBudget = 450 * time.Second
+	// rotateBudget：流式请求「等上游首字节」阶段的轮换预算。
+	//
+	// ⚠️ 必须 **> headerTimeout**（2026-12-11 review 二次复查 P0#1）：
+	// 若 rotateBudget <= headerTimeout，首次等头超时（280s）后，下一轮迭代的
+	// `time.Now().After(rotateDeadline)` 立即成立 → 直接 break →
+	// **同账号重试根本不会执行**（该分支形同虚设）。
+	// 取 440s：> headerTimeout(280s) 让同号重试有机会跑，
+	// 且 <= relayBudget(450s)，整个请求不越总预算。
+	rotateBudget = 440 * time.Second
 	// maxStickyRetries：首字节超时后同账号重试上限（保 Trae 提示词缓存）。
 	// 1 次即可盖住 CDN 边缘节点的瞬时排队；再多次只会把客户端挂在原地。
 	maxStickyRetries = 1
+	// maxServerErrorRetries：上游 5xx（服务端过载）后同账号重试上限。
+	// 5xx 是服务端容量问题，换号无用（同源站），同号重试才有意义。
+	maxServerErrorRetries = 2
 )
+
+// init 预算体系自洽性断言（2026-12-11）。
+//
+// 这套预算是**跨进程耦合**的：trae2api 的 relayBudget 必须小于下游 new-api 的
+// RELAY_TIMEOUT（http.Client.Timeout，覆盖整个响应读取）。一旦配错，症状是
+// 「客户端等不到终态帧就断连」——极难排查（上游日志一切正常）。
+//
+// 所以在编译期/启动期就把不合法组合挡下来，并给出可操作的修正提示。
+func init() {
+	// 1) 单次等头超时必须 < 总预算，否则「同号重试」永远没有时间执行。
+	if headerTimeout >= relayBudget {
+		panic(fmt.Sprintf("trae2api: headerTimeout(%v) 必须 < relayBudget(%v)",
+			headerTimeout, relayBudget))
+	}
+	// 2) 轮换预算不应超过总预算。
+	if rotateBudget > relayBudget {
+		panic(fmt.Sprintf("trae2api: rotateBudget(%v) 不应 > relayBudget(%v)",
+			rotateBudget, relayBudget))
+	}
+	// 3) ⚠️ 轮换预算必须 **> 等头超时**，否则首次等头超时后，
+	//    下一轮迭代的 `time.Now().After(rotateDeadline)` 立即成立 → 直接 break
+	//    → **同账号重试根本不会执行**（该分支形同虚设）。
+	//    2026-12-11 review 二次复查 P0#1：rotateBudget(240s) < headerTimeout(280s)
+	//    正是这个坑。
+	if rotateBudget <= headerTimeout {
+		panic(fmt.Sprintf("trae2api: rotateBudget(%v) 必须 > headerTimeout(%v)——"+
+			"否则首次等头超时后轮换预算已耗尽，同账号重试不会执行",
+			rotateBudget, headerTimeout))
+	}
+	// 4) 重试窗口（relayBudget - headerTimeout）必须覆盖实测首字节 p90(92s)，
+	//    否则慢首字节的重试会再次失败（review P0#3）。
+	if relayBudget-headerTimeout < 90*time.Second {
+		panic(fmt.Sprintf("trae2api: 重试窗口 relayBudget(%v)-headerTimeout(%v)=%v 必须 ≥90s"+
+			"（实测首字节 p90=92s），否则慢首字节的重试会再次失败",
+			relayBudget, headerTimeout, relayBudget-headerTimeout))
+	}
+}
+
+// attemptTimeout 本次尝试的 ctx 超时上界。
+//
+// ⚠️ 2026-12-11 review 二次复查 P0#2：这里**只能**由总预算剩余决定，
+// **绝不能**再用 headerTimeout 夹取。
+//
+// 因为 attempt ctx 覆盖的是**整个 body 读取**（不只是等响应头）：
+//   - 等响应头由 Transport.ResponseHeaderTimeout 单独管（= headerTimeout）；
+//   - 若这里也用 headerTimeout 夹取，一个 duration=393s 的正常长流
+//     会被 280s 拦腰截断（而 README 写着「不限制流式响应总时长」）。
+//
+// 抽成独立函数是为了让「长流不被等头超时截断」这条语义**可测**。
+func attemptTimeout(remaining time.Duration) time.Duration {
+	if remaining <= 0 {
+		return 0
+	}
+	return remaining
+}
+
+// validateBudgets 用**实际配置**校验预算体系。
+//
+// 2026-12-11（review P1#2 + 三次复查）：init() 里的断言只校验编译期常量，
+// 而真正生效的值来自环境变量（TW2A_TIMEOUT_SECONDS / TW2A_RELAY_BUDGET_SECONDS）。
+// 线上若注入不一致的值，init() 照样通过，但这套预算已经失效：
+// 单次尝试就能烧光预算 → 重试没时间 → 终态帧送不出去（下游 400s 硬墙）。
+//
+// 所以启动期必须用实际值再校验一次，不合法就**拒绝启动**（而不是带病上线）。
+//
+// 四个必须成立的约束：
+//  1. 等头超时 < 总预算；
+//  2. 等头超时 < 轮换预算（否则首次等头超时后同账号重试不会执行）；
+//  3. 重试窗口（总预算 − 等头超时）≥ 90s（覆盖实测首字节 p90=92s）；
+//  4. 总预算 < 下游 new-api 的 RELAY_TIMEOUT（跨进程耦合）。
+func validateBudgets(actualHeaderTimeout, actualRelayBudget, actualRotateBudget, downstreamRelayTimeout time.Duration) error {
+	if actualHeaderTimeout <= 0 {
+		return nil // 未注入（如测试）→ 跳过
+	}
+	if actualRelayBudget <= 0 {
+		actualRelayBudget = relayBudget
+	}
+	if actualRotateBudget <= 0 {
+		actualRotateBudget = actualRelayBudget - 10*time.Second
+	}
+	if actualHeaderTimeout >= actualRelayBudget {
+		return fmt.Errorf("上游等头超时(%v) 必须 < 总预算(%v)；请调小 TW2A_TIMEOUT_SECONDS",
+			actualHeaderTimeout, actualRelayBudget)
+	}
+	// ⚠️ 等头超时必须 < 轮换预算，否则同账号重试不会执行
+	// （首次等头超时后轮换预算已耗尽 → 直接 break）。
+	if actualHeaderTimeout >= actualRotateBudget {
+		return fmt.Errorf("上游等头超时(%v) 必须 < 轮换预算(%v)——"+
+			"否则首次等头超时后轮换预算已耗尽，同账号重试不会执行；"+
+			"请调小 TW2A_TIMEOUT_SECONDS 或调大轮换预算",
+			actualHeaderTimeout, actualRotateBudget)
+	}
+	if actualRotateBudget > actualRelayBudget {
+		return fmt.Errorf("轮换预算(%v) 不应 > 总预算(%v)", actualRotateBudget, actualRelayBudget)
+	}
+	// 重试窗口要覆盖实测首字节 p90(92s)。
+	if actualRelayBudget-actualHeaderTimeout < 90*time.Second {
+		return fmt.Errorf("重试窗口 总预算(%v)-等头超时(%v)=%v 必须 ≥90s"+
+			"（实测首字节 p90=92s），请调小 TW2A_TIMEOUT_SECONDS 或调大总预算",
+			actualRelayBudget, actualHeaderTimeout, actualRelayBudget-actualHeaderTimeout)
+	}
+	// 跨进程耦合：总预算必须 < 下游 new-api 的 RELAY_TIMEOUT。
+	if downstreamRelayTimeout > 0 && actualRelayBudget >= downstreamRelayTimeout {
+		return fmt.Errorf("总预算(%v) 必须 < 下游 new-api 的 RELAY_TIMEOUT(%v)——"+
+			"否则 new-api 会先断连、终态帧发不出去。请同步调大 new-api 的 RELAY_TIMEOUT"+
+			"（或调小本服务的 TW2A_RELAY_BUDGET_SECONDS）",
+			actualRelayBudget, downstreamRelayTimeout)
+	}
+	return nil
+}
 
 // Config handler 依赖。
 type Config struct {
@@ -77,6 +247,35 @@ type Config struct {
 	// 不吐，ResponseHeaderTimeout 管不到中段）。大 context 预填正常只需 ≤30s
 	// 出首事件，默认 120s 只切挂死不误杀慢响应；<=0 = 默认 120s。
 	StreamIdleTimeout time.Duration
+	// HeaderTimeout **实际生效**的上游首字节超时（等响应头）。
+	//
+	// 2026-12-11（review P1#2）：之前的自洽性断言只校验**编译期常量**，
+	// 而真正生效的值来自 cfg.Upstream.TimeoutSeconds（可被 TW2A_TIMEOUT_SECONDS
+	// 覆盖）。线上若注入了 300s，init() 的断言照样通过，但 280/450/440 这套
+	// 预算设计已经失效（单次就会烧掉 300s，重试没时间、终态送不出去）。
+	// 所以这里必须把**实际配置值**带进来做运行期校验。
+	//
+	// <=0 = 不额外校验（测试用；生产由 main.go 注入）。
+	HeaderTimeout time.Duration
+	// RelayBudget **实际生效**的请求总耗时上限（含 body 读取）。
+	//
+	// <=0 = 用编译期默认值（relayBudget）。
+	// 可被 TW2A_RELAY_BUDGET_SECONDS 覆盖——**必须与下游 new-api 的
+	// RELAY_TIMEOUT 同步调整**（见 DownstreamRelayTimeout）。
+	RelayBudget time.Duration
+	// RotateBudget **实际生效**的轮换预算（等上游首字节阶段）。
+	//
+	// <=0 = 自动取 RelayBudget-10s（且必须 > HeaderTimeout）。
+	// ⚠️ 必须 > HeaderTimeout，否则首次等头超时后同账号重试不会执行。
+	RotateBudget time.Duration
+	// DownstreamRelayTimeout **下游 new-api 的 RELAY_TIMEOUT**（秒）。
+	//
+	// 跨进程耦合：trae2api 的总预算必须 < 下游的墙，否则 new-api 先断连、
+	// 终态帧发不出去（症状极难排查：上游日志一切正常）。
+	//
+	// <=0 = 不校验（未知下游值时不拦启动，但会在日志里告警）。
+	// 建议在生产 compose 里显式配上，配了就在**启动期**硬校验。
+	DownstreamRelayTimeout time.Duration
 	// CallbackBase 登录回调 base URL（远程部署/反代场景，如 http://1.2.3.4:18080）；
 	// 空 = 沿用旧行为 http://127.0.0.1:<port>/authorize。
 	CallbackBase string
@@ -110,6 +309,12 @@ type Handler struct {
 	cfg Config
 	mux *http.ServeMux
 
+	// relayBudget / rotateBudget：**实际生效**的预算（启动期已用实际配置校验）。
+	// 之所以存成字段而不直接用常量：这些值可被环境变量覆盖
+	// （TW2A_RELAY_BUDGET_SECONDS 等），常量只作默认值。
+	relayBudget  time.Duration
+	rotateBudget time.Duration
+
 	usage   *UsageStore  // 使用日志（每笔模型请求）
 	details *DetailStore // 调用明细存档（请求/返回/提示词，保留 30 天）
 	proxies *ProxyPool   // 代理池（账号按名称选用）
@@ -140,6 +345,32 @@ type Handler struct {
 
 // NewHandler 构建 handler。
 func NewHandler(cfg Config) *Handler {
+	// 启动期用**实际配置**校验预算体系（2026-12-11 review P1#2 + 三次复查）。
+	// 不合法直接拒绝启动——带病上线会导致「单次尝试烧光预算 → 终态帧送不出去」。
+	//
+	// 这里用**实际生效值**（环境变量覆盖后的）而不是编译期常量，
+	// 否则 TW2A_TIMEOUT_SECONDS / TW2A_RELAY_BUDGET_SECONDS 配错时照样放行。
+	if err := validateBudgets(cfg.HeaderTimeout, cfg.RelayBudget, cfg.RotateBudget, cfg.DownstreamRelayTimeout); err != nil {
+		panic("trae2api: 预算配置不合法: " + err.Error())
+	}
+	// 实际生效的预算（供请求路径使用）。
+	effectiveRelayBudget := cfg.RelayBudget
+	if effectiveRelayBudget <= 0 {
+		effectiveRelayBudget = relayBudget
+	}
+	effectiveRotateBudget := cfg.RotateBudget
+	if effectiveRotateBudget <= 0 {
+		effectiveRotateBudget = effectiveRelayBudget - 10*time.Second
+	}
+	// 下游 new-api 的墙未知时（未配 TW2A_DOWNSTREAM_RELAY_TIMEOUT_SECONDS）
+	// 不拦启动，但**必须告警**：否则总预算超过下游墙时，new-api 会先断连、
+	// 终态帧送不出去（症状极难排查）。
+	if cfg.DownstreamRelayTimeout <= 0 {
+		log.Printf("[budget] ⚠️ 未配置 TW2A_DOWNSTREAM_RELAY_TIMEOUT_SECONDS——"+
+			"无法校验下游 new-api 的 RELAY_TIMEOUT。本服务总预算=%v；"+
+			"请确认 new-api 的 RELAY_TIMEOUT > %v（否则 new-api 会先断连、终态帧发不出去）",
+			effectiveRelayBudget, effectiveRelayBudget)
+	}
 	if cfg.MaxRotate <= 0 {
 		cfg.MaxRotate = 3
 	}
@@ -186,6 +417,9 @@ func NewHandler(cfg Config) *Handler {
 		usage:     NewUsageStore(filepath.Join(cfg.DataDir, "usage.jsonl")),
 		details:   NewDetailStore(filepath.Join(cfg.DataDir, "call-details"), int64(cfg.CallRetentionMB)*1024*1024),
 		proxies:   NewProxyPool(filepath.Join(cfg.DataDir, "proxies.json")),
+
+		relayBudget:  effectiveRelayBudget,
+		rotateBudget: effectiveRotateBudget,
 	}
 	h.mux.HandleFunc("POST /v1/chat/completions", h.withAuth(h.chatCompletions))
 	h.mux.HandleFunc("GET /v1/models", h.withAuth(h.models))
@@ -668,7 +902,24 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 	var recTerminalReason string
 	var recFirstByteMs int64
 	recAttempts := 0
+	// transientErrs 收集本次请求的**瞬时故障**（传输错误等中间态）。
+	//
+	// 2026-12-11（review P1#4）：之前中间态就直接 record()，而重试成功后
+	// 终态又 record() 一次 → **一次请求写两行 usage.jsonl**，
+	// usage/图表/attempts 统计全部失真（且与「一次请求一行」的声明不符）。
+	//
+	// 现在：中间态只累积到这里，最终那一行 record() 时合并进去
+	//（保留「出口/网络故障」分类词，面板 errs 透视仍能筛到，不丢可观测性）。
+	var transientErrs []string
 	record := func(status, errMsg string) {
+		if len(transientErrs) > 0 {
+			joined := strings.Join(transientErrs, "; ")
+			if errMsg != "" {
+				errMsg = joined + " | 最终: " + errMsg
+			} else {
+				errMsg = joined
+			}
+		}
 		p, comp, total, cRead, cCreate := parseTokenUsage(recUsage)
 		h.usage.Add(UsageEntry{
 			TS:               time.Now().UnixMilli(),
@@ -717,6 +968,7 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 	var hangNoted bool           // 本请求是否已给模型挂死观察窗记过一笔（双账号同轮失败只计一次）
 	var canceled bool            // 下游客户端已断开（context canceled）：不是出口故障，不惩罚账号/不熔断
 	var headerTimeoutRetries int // 首字节超时后的同账号重试次数（保缓存不换号）
+	var serverErrorRetries int   // 上游 5xx 后的同账号重试次数（服务端过载，换号无用）
 
 	// 流式请求：先把 SSE 头 + 首个心跳注释发给客户端，再进轮换。
 	// 之后上游首字节慢（120s 头等待悬挂）时客户端已拿 200 且线上有心跳流动，
@@ -750,8 +1002,14 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 	}
 	var rotateDeadline time.Time
 	if sw != nil {
-		rotateDeadline = time.Now().Add(rotateBudget)
+		rotateDeadline = time.Now().Add(h.rotateBudget)
 	}
+	// relayDeadline：**所有尝试共享**的总耗时上限（非流式也适用）。
+	// 之前非流式路径完全没有预算约束，会无限轮换；流式也只有 rotateBudget
+	// （且 rotateBudget 曾与下游 new-api 的 RELAY_TIMEOUT 冲突）。
+	// relayBudget 必须 < 下游 new-api 的 RELAY_TIMEOUT，否则下游先断、
+	// 终态帧发不出去（2026-12-11 review）。
+	relayDeadline := time.Now().Add(h.relayBudget)
 
 	for i := 0; i < h.cfg.MaxRotate; i++ {
 		if clientGone(r) {
@@ -761,13 +1019,19 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 			break
 		}
 		if !rotateDeadline.IsZero() && time.Now().After(rotateDeadline) {
-			lastErr = fmt.Errorf("upstream slow episode: rotation budget (%v) exhausted before any upstream data", rotateBudget)
+			lastErr = fmt.Errorf("upstream slow episode: rotation budget (%v) exhausted before any upstream data", h.rotateBudget)
 			recTerminalReason = "rotate_exhausted"
-			log.Printf("chat rotation: budget exhausted (%.0fs), stop rotating", rotateBudget.Seconds())
+			log.Printf("chat rotation: budget exhausted (%.0fs), stop rotating", h.rotateBudget.Seconds())
 			break
 		}
 		acct := h.cfg.Pool.PickSticky(stickyKey, tried)
 		if acct == nil {
+			// 注意：只在**还没记录过原因**时写 no_account——
+			// 限流/5xx 等已在各自分支设过更精确的原因，不应被这里覆盖
+			//（2026-12-11 review P1#6）。
+			if recTerminalReason == "" {
+				recTerminalReason = "no_account"
+			}
 			break
 		}
 		tried[acct.UID] = true
@@ -789,7 +1053,11 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 				log.Printf("refresh uid=%s: 出口/网络故障（不计账号错误）: %v", acct.UID, shortErr(err))
 				h.cfg.Pool.NoteTransportError(acct.UID, h.cfg.TransportCooldown, "刷新 token 出口故障: "+shortErr(err))
 				// 落一行使用记录（不计成账/不扣零成本）：errs 透视才有「出口/网络故障」可看。
-				record("error", "出口/网络故障（刷新token）: "+shortErr(err))
+				// 只落日志，不写 usage（2026-12-11 修重复记录）：
+				// 瞬时故障：累积到 transientErrs（**不单独落 usage 行**，
+				// 否则重试成功后会有两行；见 record() 的说明）。
+				transientErrs = append(transientErrs, "出口/网络故障（刷新token）: "+shortErr(err))
+				log.Printf("chat_stream uid=%s: 出口/网络故障（刷新token）: %v", acct.UID, shortErr(err))
 			default:
 				h.cfg.Pool.Cooldown(acct.UID, pool.CoolErr, h.cfg.ErrCooldown, "refresh: "+err.Error())
 			}
@@ -801,8 +1069,52 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 
 		// 首字节耗时测量点：从发起上游请求到拿到响应头（或超时）。
 		// ChatStream 内部已完成建连+首字节等待，这里取调用前后的差值即可。
+		// 每次尝试用**剩余总预算**做 ctx deadline：保证「单次尝试 + 全部轮换」
+		// 不会超过 relayBudget，也就不会超过下游 new-api 的 RELAY_TIMEOUT
+		// （2026-12-11 review：之前最坏 900s 会被下游 400s 硬断，终态发不出去）。
+		attemptCtx := r.Context()
+		var cancelAttempt context.CancelFunc
+		// 每次尝试的 ctx 超时 = **剩余总预算**（不再用 headerTimeout 夹取！）。
+		//
+		// ⚠️ 2026-12-11 review 二次复查 P0#2：
+		// 之前这里写的是 `attemptQuota = headerTimeout(280s)`，
+		// 而 attempt ctx 覆盖的是**整个 body 读取**（不只是等响应头），
+		// 于是：
+		//   - 一个 duration=393s 的正常长流被 280s 拦腰截断
+		//     （README 写着「不限制流式响应总时长」—— 实现与文档不符）；
+		//   - 「等响应头超时」与「整体请求预算」被混成一个语义。
+		//
+		// 正确的分工：
+		//   - **等响应头**由 Transport.ResponseHeaderTimeout 管（280s，只管等头）；
+		//   - **整体**（含 body 读取）由本 ctx 管，上界 = 剩余总预算（≤375s）。
+		//
+		// 重试窗口 = relayBudget - headerTimeout = 375-280 = 95s，
+		// 覆盖实测首字节 p90=92s（review P0#3：之前统一 60s 太短，
+		// 慢首字节的重试会再次失败）。
+		if rem := time.Until(relayDeadline); rem > 0 {
+			attemptCtx, cancelAttempt = context.WithTimeout(r.Context(), attemptTimeout(rem))
+		} else {
+			// 预算已尽：不再发起上游请求。
+			lastErr = fmt.Errorf("relay budget (%v) exhausted before attempt", h.relayBudget)
+			recTerminalReason = "relay_budget_exhausted"
+			break
+		}
+		if cancelAttempt != nil {
+			// ⚠️ 绝不能在 ChatStreamWithRateLimit 返回后立刻 cancel()！
+			//
+			// Go 的 request context 控制**整个 body 生命周期**（不只是建连与响应头）：
+			// 提前 cancel 会让真实上游流在首块缓冲后报 `context canceled`，
+			// 非流式 Aggregate 同理。2026-12-11 用**真实 httptest.Server** 复现：
+			// 上游返回了 3 个 chunk，客户端收到的却是「上游流中断: context canceled」。
+			// （fake RoundTripper 不模拟 ctx→body 的传导，所以之前测不出来。）
+			//
+			// 正确时机：body 被**读完**之后（流式 StreamWithHooks / 非流式 Aggregate
+			// 都是同步消费）→ 即本次迭代结束时。Go 1.22+ 的 per-iteration defer
+			// 正好在迭代结束执行，能覆盖 continue / break / return 所有路径。
+			defer cancelAttempt()
+		}
 		upstreamStart := time.Now()
-		rc, status, respBody, terr := h.cfg.Upstream.ChatStream(r.Context(), acct, body)
+		rc, status, respBody, terr, rl := h.cfg.Upstream.ChatStreamWithRateLimit(attemptCtx, acct, body)
 		recFirstByteMs = time.Since(upstreamStart).Milliseconds()
 		recAttempts++
 		if terr != nil {
@@ -820,7 +1132,16 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 				// 例外：等待响应头超时。它发生在上游已建连、正在预填大上下文时，
 				// 是「上游慢」而非「出口坏」；隔离出口会让超时风暴把全部账号摘掉，
 				// 直接变成 all accounts unavailable（2026-11-13 实证）。
-				if isHeaderTimeout(terr) {
+				//
+				// 「等头超时」有两种形态（2026-12-11 review 二次复查）：
+				//   ① Transport.ResponseHeaderTimeout → "awaiting response headers"；
+				//   ② attempt ctx 的 deadline —— 重试时剩余预算(95s) < 等头超时(280s)，
+				//      ctx 会先掐 → "context deadline exceeded"。
+				// 两者语义一致（上游没在预算内给出响应头），都要走「可重试、
+				// 不隔离出口」的分支；否则重试时的预算耗尽会被误判成出口坏了，
+				// 把账号的出口隔离 5 分钟（雪上加霜）。
+				ctxHeaderTimeout := attemptCtx.Err() == context.DeadlineExceeded
+				if isHeaderTimeout(terr) || ctxHeaderTimeout {
 					recTerminalReason = "header_timeout"
 					// 首字节超时 = 上游在预填大上下文时慢（不是出口坏、不是账号坏）。
 					//
@@ -847,8 +1168,13 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 					log.Printf("chat_stream uid=%s: 出口/网络故障（不计账号错误）: %v", acct.UID, shortErr(terr))
 					h.cfg.Pool.NoteTransportError(acct.UID, h.cfg.TransportCooldown, "出口/网络故障: "+shortErr(terr))
 				}
-				// 落一行使用记录：面板 errs 透视才看得到超时/出口风暴（2026-10-18 周日晚高峰实测缺口）。
-				record("error", "出口/网络故障: "+shortErr(terr))
+				// 瞬时故障：累积到 transientErrs（不单独落 usage 行，见 record() 说明）。
+				//
+				// 注：等头超时也计入（粗分类沿用既有行为，面板 errs 透视按
+				// 「出口/网络故障」筛传输类问题）；精确区分靠 terminal_reason
+				// （header_timeout vs transport_error），面板可据此细分。
+				transientErrs = append(transientErrs, "出口/网络故障: "+shortErr(terr))
+				log.Printf("chat_stream uid=%s: 出口/网络故障: %v", acct.UID, shortErr(terr))
 				// 模型级挂死观察窗：每请求记一笔（传输故障按请求去重，避免双账号
 				// 同轮双计；账号轮换对「上游管道黑溺」无解，跨请求累计到阈值即熔断）。
 				// 只收「挂死型」故障（超时/等首字节超时）：握手 EOF、连接被拒这类
@@ -867,22 +1193,41 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 		}
 		if status >= 400 {
 			kind := upstream.Classify(status, string(respBody))
+			// 限流信息（Retry-After / 业务码 4011·4008 / 解析出的冷却时长）。
+			// 2026-12-11：限流类错误与「服务端过载（5xx）」必须分开处理：
+			//   - 5xx：服务端过载 → 保留粘性 + 同号重试（换号=缓存冷=更慢）；
+			//   - 429/4011/4008：**账号级不可用** → 硬冷却到恢复时刻，
+			//     期间不得选中（否则其他会话会继续打到被限流的账号）。
 			switch kind {
 			case upstream.ErrPlanLimit:
 				h.cfg.Pool.Cooldown(acct.UID, pool.CoolPlan, h.cfg.PlanCooldown, "plan 权益不足")
 				lastErr = &upstream.Error{Kind: kind, Status: status, Msg: string(respBody)}
 				continue
-			case upstream.ErrSoftRate:
-				h.cfg.Pool.Cooldown(acct.UID, pool.CoolSoft, h.cfg.SoftCooldown, "429 rate limit")
-				lastErr = &upstream.Error{Kind: kind, Status: status, Msg: string(respBody)}
+			case upstream.ErrSoftRate, upstream.ErrQuotaExhausted:
+				// 限流：按上游告知的时长冷却（解析不出则兜底 1 分钟）。
+				// 冷却期间该账号**不可用**（不是软冷却）——用户要求「429 就是不可用」。
+				cooldown := time.Duration(rl.CooldownSec) * time.Second
+				if cooldown <= 0 {
+					cooldown = time.Duration(upstream.RateLimitDefaultSec) * time.Second
+				}
+				recTerminalReason = "rate_limited"
+				reason := fmt.Sprintf("限流 %d（冷却 %s）", status, cooldown.Round(time.Second))
+				log.Printf("chat_stream uid=%s: %s body=%s", acct.UID, reason,
+					truncateStr(strings.TrimSpace(string(respBody)), 200))
+				// 硬冷却（until）→ 该账号在恢复前不会被选中（含粘性）。
+				h.cfg.Pool.Cooldown(acct.UID, pool.CoolErr, cooldown, reason)
+				lastErr = &upstream.Error{
+					Kind: kind, Status: status, Msg: string(respBody),
+					RetryAfterSec: rl.RetrySec, ResetAtUnixSec: rl.ResetAtUnixSec,
+				}
 				continue
 			case upstream.ErrSessionDead:
 				h.cfg.Pool.Disable(acct.UID, "session dead")
 				lastErr = &upstream.Error{Kind: kind, Status: status, Msg: string(respBody)}
 				continue
 			case upstream.ErrNotFound:
-				// 404 短冷却不累计 errCount（防雪崩）
-				h.cfg.Pool.Cooldown(acct.UID, pool.CoolSoft, h.cfg.SoftCooldown, "upstream 404")
+				// 404 短冷却不累计 errCount（防雪崩）；同样按「账号级不可用」处理。
+				h.cfg.Pool.Cooldown(acct.UID, pool.CoolErr, h.cfg.SoftCooldown, "upstream 404")
 				lastErr = &upstream.Error{Kind: kind, Status: status, Msg: string(respBody)}
 				continue
 			default:
@@ -903,10 +1248,21 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 				// 自然少超时。errCount 只留给「账号真的坏了」的场景（会话失效/权益不足）。
 				if kind == upstream.ErrServer {
 					recTerminalReason = "upstream_5xx"
-					log.Printf("chat_stream uid=%s: 上游 5xx (%d，服务端过载，软冷却不换号): %s",
+					log.Printf("chat_stream uid=%s: 上游 5xx (%d，服务端过载，**同账号重试**保缓存): %s",
 						acct.UID, status, truncateStr(strings.TrimSpace(string(respBody)), 200))
 					h.cfg.Pool.NoteUpstreamOverload(acct.UID, h.cfg.SoftCooldown,
 						fmt.Sprintf("upstream %d（服务端过载）", status))
+					// 关键（2026-12-11 review）：选号后 handler 立即 tried[uid]=true，
+					// 而 PickSticky/pickBy 都会跳过 tried 里的账号 → 软冷却账号根本
+					// 不会被重新选中 → **单账号时直接 503**。
+					// 所以重试前必须 delete(tried, uid)，让 PickSticky 再次选中它。
+					//
+					// 为何重试而不是换号：5xx 是服务端过载，换账号绕不开（同源站），
+					// 且换号 = Trae 提示词缓存全冷 = 预填更慢 = 更容易再 504。
+					if serverErrorRetries < maxServerErrorRetries {
+						serverErrorRetries++
+						delete(tried, acct.UID)
+					}
 				} else {
 					h.cfg.Pool.NoteError(acct.UID, h.cfg.ErrThreshold, h.cfg.ErrCooldown)
 				}
@@ -927,8 +1283,15 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 			// 流内业务错误（1005 plan/5xx 等）→ 冷却账号，错误信息注入 SSE。
 			// sw（互斥包装）同时被心跳 goroutine 使用，避免与 chunk 写交错。
 			var streamErrMsg string
+			// soloErr 捕获上游业务错误结构体指针：upstream 层写完终态帧后会把
+			// TerminalWritten 置真（回调在写帧**之前**触发，所以只能在
+			// StreamWithHooks 返回后读这个字段）。
+			// 为真时 handler **不得再写**终态，否则下游收到两帧错误 + 两个 [DONE]
+			// （2026-12-11 实测复现）。
+			var soloErr *upstream.SOLOStreamError
 			streamErr := upstream.StreamWithHooks(sw, rc, configName, func(se *upstream.SOLOStreamError) {
-				h.handleStreamError(acct.UID, se)
+				h.handleStreamError(acct.UID, se, rl.RetryAfterHeader)
+				soloErr = se
 				streamErrMsg = fmt.Sprintf("code=%d %s", se.Code, se.Msg)
 			}, func(m map[string]any) { recUsage = m }, func(delta map[string]any) {
 				if c, ok := delta["content"].(string); ok {
@@ -952,16 +1315,44 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 				recTerminalReason = "idle_kill"
 				streamErrMsg = fmt.Sprintf("上游流内冻结（%v 无新事件，看门狗断流）: %v", h.cfg.StreamIdleTimeout, shortErr(streamErr))
 			case streamErr != nil:
-				recTerminalReason = "stream_error"
-				streamErrMsg = "上游流中断: " + shortErr(streamErr)
+				// 读 body 阶段的 ctx 超时 = **总预算耗尽**（不是上游流中断）。
+				//
+				// 2026-12-11 review 二次复查 P0#2：attempt ctx 的 deadline 现在管的是
+				// **整个 body 读取**（不再只管等响应头）。所以流中途的 ctx 超时
+				// 意味着「本请求用完了总预算」，应报 relay_budget_exhausted，
+				// 而不是含糊的「上游流中断」（后者会被误归类为上游故障）。
+				if attemptCtx.Err() == context.DeadlineExceeded {
+					recTerminalReason = "relay_budget_exhausted"
+					streamErrMsg = fmt.Sprintf("请求总预算耗尽（%v）：上游流被截断: %v",
+						h.relayBudget, shortErr(streamErr))
+				} else {
+					recTerminalReason = "stream_error"
+					streamErrMsg = "上游流中断: " + shortErr(streamErr)
+				}
 			}
 			if canceledStream {
 				// 连接已死，终态写不出去，直接收尾。
+			} else if soloErr != nil && soloErr.TerminalWritten {
+				// 上游业务错误帧的终态已由 upstream 层写入（标准 chunk + error 对象 +
+				// [DONE]）。这里只落账，**不再写**终态（否则下游收到重复终态）。
+				//
+				// 终态原因要区分限流（2026-12-11 review P0#3）：
+				// 4011（频率超限）/4008（配额耗尽）是**限流**，不是泛泛的「业务错误」，
+				// 否则面板/告警无法把限流与 1005 权益不足分开统计。
+				switch soloErr.Kind() {
+				case upstream.ErrSoftRate, upstream.ErrQuotaExhausted:
+					recTerminalReason = "rate_limited"
+				case upstream.ErrPlanLimit:
+					recTerminalReason = "plan_limit"
+				default:
+					recTerminalReason = "upstream_business_error"
+				}
+				record("error", streamErrMsg)
 			} else if streamErrMsg != "" {
 				record("error", streamErrMsg)
 				if sw != nil {
 					// 流头已提交：终态以流内 error 事件 + [DONE] 收尾（客户端可见失败）。
-					writeSSETerminalError(sw, streamErrMsg)
+					writeSSETerminalError(sw, streamErrMsg, configName)
 				}
 			} else {
 				recTerminalReason = "ok"
@@ -1032,7 +1423,7 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 	record("error", msg)
 	if sw != nil {
 		// SSE 头已提交：终态以流内 error 事件 + [DONE] 收尾（客户端全程保持在线）。
-		writeSSETerminalError(sw, msg)
+		writeSSETerminalError(sw, msg, configName)
 		return
 	}
 	writeOpenAIError(w, http.StatusServiceUnavailable, "no_healthy_account", msg)
@@ -1119,10 +1510,32 @@ func menuSourceLabel() string {
 
 // handleStreamError 流式响应中的上游业务错误 → pool 冷却状态机。
 // 1005 plan 权益不足 → 长冷却；其余（5xx/参数错误等）→ 累计错误冷却。
-func (h *Handler) handleStreamError(uid string, se *upstream.SOLOStreamError) {
+// handleStreamError 处理上游**流内**业务错误（event:error）的账号侧策略。
+//
+// 2026-12-11（review P0#3）：之前只区分 plan 权益不足，其余一律 NoteError
+// （连续 3 次才硬冷却 10min）。这让**流内的 4011/4008 限流几乎无效**：
+//   - SOLO 的限流错误是 **HTTP 200 + event:error**（不是 4xx），
+//     走不到 handler 里 `status >= 400` 的限流分支；
+//   - 4011（频率超限）/4008（配额耗尽）只被 NoteError 记一笔，
+//     账号仍会被粘性选中继续打 → 限流正反馈。
+//
+// 现在：4011/4008 按上游告知的时长**硬冷却**（恢复前不可用，含粘性）。
+//
+// retryAfterHeader：HTTP 响应头的 Retry-After 原文（流内错误只有头里有恢复时长）。
+func (h *Handler) handleStreamError(uid string, se *upstream.SOLOStreamError, retryAfterHeader string) {
 	switch se.Kind() {
 	case upstream.ErrPlanLimit:
 		h.cfg.Pool.Cooldown(uid, pool.CoolPlan, h.cfg.PlanCooldown, "plan 权益不足")
+	case upstream.ErrSoftRate, upstream.ErrQuotaExhausted:
+		// 限流（4011 频率超限 / 4008 配额耗尽）：按上游给的时长硬冷却。
+		rl := upstream.RateLimitForBizCode(se.Code, retryAfterHeader, time.Now())
+		cooldown := time.Duration(rl.CooldownSec) * time.Second
+		if cooldown <= 0 {
+			cooldown = time.Duration(upstream.RateLimitDefaultSec) * time.Second
+		}
+		reason := fmt.Sprintf("限流 %d（冷却 %s）", se.Code, cooldown.Round(time.Second))
+		log.Printf("chat_stream uid=%s: 流内限流 → %s", uid, reason)
+		h.cfg.Pool.Cooldown(uid, pool.CoolErr, cooldown, reason)
 	default:
 		h.cfg.Pool.NoteError(uid, h.cfg.ErrThreshold, h.cfg.ErrCooldown)
 	}

@@ -8,11 +8,13 @@
 package server
 
 import (
-	"encoding/json"
 	"io"
 	"net/http"
+	"strings"
 	"sync"
 	"time"
+
+	"trae2api-web/internal/upstream"
 )
 
 // heartbeatWriter 带互斥的 ResponseWriter/Flusher 包装；Header 透传（SSE 头已提交），
@@ -69,36 +71,64 @@ func runHeartbeat(w http.ResponseWriter, done <-chan struct{}) {
 	}
 }
 
+// terminalErrorCode 从终态消息推导一个**反映真实原因**的错误码（字符串）。
+// 2026-12-11：之前固定写死 "no_healthy_account"，导致 header_timeout /
+// upstream_5xx / rate_limited 等全部被标成「无账号可用」，客户端与面板都
+// 分辨不出真实故障类型。
+func terminalErrorCode(msg string) string {
+	l := strings.ToLower(msg)
+	switch {
+	case strings.Contains(l, "限流") || strings.Contains(l, "rate limit") || strings.Contains(l, "429"):
+		return "rate_limited"
+	case strings.Contains(l, "504") || strings.Contains(l, "502") || strings.Contains(l, "503") ||
+		strings.Contains(l, "5xx") || strings.Contains(l, "server error"):
+		return "upstream_server_error"
+	case strings.Contains(l, "首字节超时") || strings.Contains(l, "header timeout") ||
+		strings.Contains(l, "awaiting response headers"):
+		return "upstream_header_timeout"
+	case strings.Contains(l, "预算") || strings.Contains(l, "budget"):
+		return "relay_budget_exhausted"
+	case strings.Contains(l, "冻结") || strings.Contains(l, "看门狗"):
+		return "upstream_stream_idle"
+	case strings.Contains(l, "客户端断开"):
+		return "client_gone"
+	case strings.Contains(l, "no healthy account") || strings.Contains(l, "all accounts unavailable"):
+		return "no_healthy_account"
+	default:
+		return "upstream_error"
+	}
+}
+
 // writeSSETerminalError SSE 头已提交后的终态报错。
 //
-// 协议约束（2026-12-11 对齐 new-api rc.49 实测）：
+// 协议约束（2026-12-11 对齐 new-api rc.49/rc.52 实测）：
 // 下游 new-api 的流扫描器对每一行 data: 帧都无条件 json.Unmarshal 到
 // dto.ChatCompletionsStreamResponse（该结构体只有 id/object/created/model/
-// system_fingerprint/choices/usage 六个字段，**没有 error 字段**）。
-// 于是：
+// system_fingerprint/choices/usage 六个字段，**没有 error 字段**）。于是：
 //   - data: "错误字符串"  → 反序列化目标是 struct 而实参是 string
-//     → panic 级错误 "json: cannot unmarshal string into Go value of type
-//     dto.ChatCompletionsStreamResponse"；真实原因（上游 504 / 首字节超时）
-//     被这个二次错误彻底掩盖，客户端只看到一个无法理解的解析失败。
+//     → `json: cannot unmarshal string into Go value of type
+//     dto.ChatCompletionsStreamResponse`；真实原因（上游 504 / 首字节超时）
+//     被这个二次错误彻底掩盖。
 //   - data: {"error":{...}} → 结构体无 error 字段，json 忽略未知字段 →
-//     **解析成功**，帧内容被原样透传给客户端；new-api 侧不报错，
-//     语义由客户端（OpenAI 兼容 SDK）识别 error 对象后自行处理。
+//     **解析成功**，但 new-api **不会识别它是错误**：它只看 choices，
+//     没有 choices 就不记任何东西；随后收到 [DONE] 就把 end_reason 设为 done
+//     → IsNormalEnd() 为真 → **记为正常结束**（客户端看到「空回复成功」，
+//     甚至可能被 ResponseText2Usage 按 prompt 估算 usage 而误计费）。
 //
-// 因此终态只发一帧「OpenAI 错误对象」，不再发裸字符串帧，也不再发
-// event: error 行（new-api 扫描器对非 data: 前缀的行直接丢弃，发了无意义）。
+// 因为 new-api 不改（不升级、不改码），只能由本层规避。终态发**两帧**：
+//
+//	帧1（关键）：一个**标准 chat.completion.chunk**，错误信息放在
+//	    delta.content 里、finish_reason 置 "stop"。
+//	    → new-api 能正常解析（不再是 unmarshal 错误）；
+//	    → new-api 看到 finish_reason 非空 → MarkCompleted，状态自洽；
+//	    → 客户端**必定看到错误文字**，不会误判成「空回复成功」。
+//	帧2：保留 OpenAI error 对象，给懂行的客户端、以及未来 new-api 若支持了能用上。
+//	末帧：data: [DONE]
+//
 // 单次 Write 保证与心跳不交错。
-func writeSSETerminalError(w io.Writer, msg string) {
-	payload, _ := json.Marshal(map[string]any{
-		"error": map[string]any{
-			"message": msg,
-			"type":    "api_error",
-			"code":    "no_healthy_account",
-		},
-	})
-	var buf []byte
-	buf = append(buf, []byte("data: ")...)
-	buf = append(buf, payload...)
-	buf = append(buf, '\n', '\n')
-	buf = append(buf, []byte("data: [DONE]\n\n")...)
-	_, _ = w.Write(buf)
+func writeSSETerminalError(w io.Writer, msg, model string) {
+	// 复用 upstream 包的实现（同一套格式，避免两处漂移）。
+	// code 按真实原因推导（header_timeout / upstream_5xx / rate_limited …），
+	// 不再固定写死 no_healthy_account（2026-12-11 review P1#6c）。
+	_ = upstream.WriteSSETerminal(w, nil, msg, model, terminalErrorCode(msg))
 }
