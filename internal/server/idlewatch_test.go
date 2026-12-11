@@ -154,7 +154,9 @@ func TestChatStreamIdleMidStreamTerminal(t *testing.T) {
 		t.Fatalf("idle kill took too long: %v", d)
 	}
 	body := rec.Body.String()
-	if !strings.Contains(body, "event: error") || !strings.Contains(body, "data: [DONE]") {
+	// 终态：单帧 OpenAI 错误对象 + [DONE]（不再有 event: error 行，见
+	// chatstream_terminal_test.go 的协议说明）。
+	if !strings.Contains(body, `"error"`) || !strings.Contains(body, "data: [DONE]") {
 		t.Fatalf("want in-stream terminal error + [DONE], body=%s", body)
 	}
 	if !strings.Contains(body, "看门狗断流") {

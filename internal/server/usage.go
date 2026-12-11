@@ -35,6 +35,16 @@ type UsageEntry struct {
 	Rate             float64 `json:"rate"`
 	Cost             float64 `json:"cost"` // total_tokens × rate（相对估算）
 	DurationMs       int64   `json:"duration_ms"`
+	// TerminalReason 终态原因（2026-12-11 新增，可观测性）：
+	// ok | header_timeout | upstream_5xx | client_gone | idle_kill |
+	// stream_error | rotate_exhausted | no_account。
+	// 以前只靠 error 文本猜是「上游慢」还是「上游死」，无法按维度告警。
+	TerminalReason string `json:"terminal_reason,omitempty"`
+	// FirstByteMs 上游首字节耗时（毫秒）：衡量上游预填耗时，
+	// 与 prompt_tokens 交叉就能定位「冷缓存大 prompt」场景。
+	FirstByteMs int64 `json:"first_byte_ms,omitempty"`
+	// Attempts 本次请求实际尝试的账号数：1 = 一次成功；>1 = 发生过轮换。
+	Attempts int `json:"attempts,omitempty"`
 }
 
 // UsageStore 环形日志存储。

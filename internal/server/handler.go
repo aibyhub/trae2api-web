@@ -29,9 +29,27 @@ import (
 //   - rotateBudget：流式请求「等上游首字节」阶段的总预算——预算内允许逐号轮换，
 //     超出直接给流内 error 终态（历史上慢首字节集中爆发时曾出现逐号 ×120s 的
 //     无限串行悬挂，客户端全程无字节）。
+//
+// 预算与单次首字节超时的关系（2026-12-11 修正）：
+// 上游单次首字节超时 = cfg.Upstream.TimeoutSeconds（默认 300s）。旧版把
+// rotateBudget 也设成 5min，导致**第一跳就把预算烧光**：单次等满 300s 后，
+// 循环进入下一轮时 `time.Now().After(rotateDeadline)` 已成立 → 直接 break，
+// MaxRotate=3 形同虚设，「逐号轮换」在这类慢首字节场景根本没机会执行，
+// 表现为一律 300s 后 all accounts unavailable。
+//
+// 现把预算设为**单次超时的 2.5 倍**（12min > 2×300s），保证：
+//   - 至少能真正换号 1~2 次（换号对「真死出口」有效）；
+//   - 换号仍不够时，客户端也能拿到明确终态而不是悬挂。
+//
+// 注意：换号本身对「慢首字节」是负作用（换号 = Trae 提示词缓存冷 = 更慢），
+// 所以首字节超时优先走 sticky 同号重试（见 handler 首字节超时分支），
+// 轮换只作为出口真死时的兜底。
 const (
 	heartbeatInterval = 5 * time.Second
-	rotateBudget      = 5 * time.Minute
+	rotateBudget      = 12 * time.Minute
+	// maxStickyRetries：首字节超时后同账号重试上限（保 Trae 提示词缓存）。
+	// 1 次即可盖住 CDN 边缘节点的瞬时排队；再多次只会把客户端挂在原地。
+	maxStickyRetries = 1
 )
 
 // Config handler 依赖。
@@ -645,6 +663,11 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 	var recUID string
 	var recUsage map[string]any
 	var recContent, recReasoning strings.Builder
+	// 可观测性（2026-12-11）：终态原因 / 首字节耗时 / 尝试次数。
+	// 以前只能靠 error 文本反推故障类型，无法按 prompt 规模或终态原因告警。
+	var recTerminalReason string
+	var recFirstByteMs int64
+	recAttempts := 0
 	record := func(status, errMsg string) {
 		p, comp, total, cRead, cCreate := parseTokenUsage(recUsage)
 		h.usage.Add(UsageEntry{
@@ -662,6 +685,9 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 			Rate:             rate,
 			Cost:             round2(float64(total) * rate),
 			DurationMs:       time.Since(start).Milliseconds(),
+			TerminalReason:   recTerminalReason,
+			FirstByteMs:      recFirstByteMs,
+			Attempts:         recAttempts,
 		})
 		// 调用明细存档（30 天）：上游请求参数（保结构截断）+ 返回内容 + 系统提示词
 		respUsage := recUsage
@@ -688,8 +714,9 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 
 	tried := map[string]bool{}
 	var lastErr error
-	var hangNoted bool // 本请求是否已给模型挂死观察窗记过一笔（双账号同轮失败只计一次）
-	var canceled bool  // 下游客户端已断开（context canceled）：不是出口故障，不惩罚账号/不熔断
+	var hangNoted bool           // 本请求是否已给模型挂死观察窗记过一笔（双账号同轮失败只计一次）
+	var canceled bool            // 下游客户端已断开（context canceled）：不是出口故障，不惩罚账号/不熔断
+	var headerTimeoutRetries int // 首字节超时后的同账号重试次数（保缓存不换号）
 
 	// 流式请求：先把 SSE 头 + 首个心跳注释发给客户端，再进轮换。
 	// 之后上游首字节慢（120s 头等待悬挂）时客户端已拿 200 且线上有心跳流动，
@@ -735,6 +762,7 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 		}
 		if !rotateDeadline.IsZero() && time.Now().After(rotateDeadline) {
 			lastErr = fmt.Errorf("upstream slow episode: rotation budget (%v) exhausted before any upstream data", rotateBudget)
+			recTerminalReason = "rotate_exhausted"
 			log.Printf("chat rotation: budget exhausted (%.0fs), stop rotating", rotateBudget.Seconds())
 			break
 		}
@@ -744,6 +772,9 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 		}
 		tried[acct.UID] = true
 		recUID = acct.UID
+		// stickyRetry：首字节超时后对**同一账号**重试的次数（见下方首字节超时分支）。
+		// 重试前把该账号从 tried 里摘掉，使 PickSticky 能再次选中它（换号会丢缓存）。
+		retrySameAcct := false
 
 		// token 临近过期 → 先 refresh（持锁重查，避免并发重复轮换；失败冷却换号）
 		refreshed, err := h.cfg.Upstream.RefreshTokenIfNeeded(acct, h.cfg.RefreshSkew)
@@ -768,7 +799,12 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 			_ = acct.SaveAtomic()
 		}
 
+		// 首字节耗时测量点：从发起上游请求到拿到响应头（或超时）。
+		// ChatStream 内部已完成建连+首字节等待，这里取调用前后的差值即可。
+		upstreamStart := time.Now()
 		rc, status, respBody, terr := h.cfg.Upstream.ChatStream(r.Context(), acct, body)
+		recFirstByteMs = time.Since(upstreamStart).Milliseconds()
+		recAttempts++
 		if terr != nil {
 			lastErr = terr
 			if clientGone(r) {
@@ -785,8 +821,29 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 				// 是「上游慢」而非「出口坏」；隔离出口会让超时风暴把全部账号摘掉，
 				// 直接变成 all accounts unavailable（2026-11-13 实证）。
 				if isHeaderTimeout(terr) {
-					log.Printf("chat_stream uid=%s: 首字节超时（上游预填慢，不隔离出口）: %v", acct.UID, shortErr(terr))
+					recTerminalReason = "header_timeout"
+					// 首字节超时 = 上游在预填大上下文时慢（不是出口坏、不是账号坏）。
+					//
+					// 关键：换号在这里是**负作用**——Trae 的提示词缓存按账号隔离，
+					// 换号 = 缓存全冷 = 下一个账号要全量预填 = 更慢 = 更容易再超时。
+					// 所以首字节超时优先**同账号重试**（缓存仍在，可能直接命中）。
+					//
+					// 同号重试上限 1 次：第一次 300s 没拿到首字节，第二次大概率同样；
+					// 再给一次机会是为了盖住「CDN 边缘节点偶发排队」这种瞬时抖动
+					// （实测上游 volc-dcdn 在繁忙时会对同一请求先吐 504，CDN 抖动是随机的）。
+					// 第二次仍超时 → 放弃同号重试，交给轮换换号（换号至少能躲开死出口）。
+					if stickyKey != "" && headerTimeoutRetries < maxStickyRetries {
+						headerTimeoutRetries++
+						retrySameAcct = true
+						// 从 tried 摘除 → PickSticky 会再次优先返回这个 sticky 账号
+						delete(tried, acct.UID)
+						log.Printf("chat_stream uid=%s: 首字节超时，**同账号重试**（%d/%d，保 Trae 提示词缓存，不换号）: %v",
+							acct.UID, headerTimeoutRetries, maxStickyRetries, shortErr(terr))
+					} else {
+						log.Printf("chat_stream uid=%s: 首字节超时（上游预填慢，不隔离出口）: %v", acct.UID, shortErr(terr))
+					}
 				} else {
+					recTerminalReason = "transport_error"
 					log.Printf("chat_stream uid=%s: 出口/网络故障（不计账号错误）: %v", acct.UID, shortErr(terr))
 					h.cfg.Pool.NoteTransportError(acct.UID, h.cfg.TransportCooldown, "出口/网络故障: "+shortErr(terr))
 				}
@@ -802,6 +859,9 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 				}
 			} else {
 				h.cfg.Pool.NoteError(acct.UID, h.cfg.ErrThreshold, h.cfg.ErrCooldown)
+			}
+			if retrySameAcct {
+				continue
 			}
 			continue
 		}
@@ -826,7 +886,30 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 				lastErr = &upstream.Error{Kind: kind, Status: status, Msg: string(respBody)}
 				continue
 			default:
-				h.cfg.Pool.NoteError(acct.UID, h.cfg.ErrThreshold, h.cfg.ErrCooldown)
+				// 上游 5xx（ErrServer）是**上游服务端过载**，不是账号的问题。
+				//
+				// 2026-12-11 线上实测：上游前置是火山 CDN（volc-dcdn），源站繁忙时
+				// 直接吐 504 HTML 错误页。这是 Trae 侧的容量问题，与账号健康度无关。
+				//
+				// 原实现在这里 NoteError（连续 3 次 → 账号冷却 10min）会造成正反馈：
+				//   上游 504 → NoteError → 账号冷却 → healthy() 判否 → PickSticky 丢失
+				//   → 会话粘性断链 → 换号 → Trae 提示词缓存全冷 → 预填更慢
+				//   → 更容易 504 → 账号再被 NoteError …
+				// 结果是偶发的上游抖动被放大成成片的「all accounts unavailable」，
+				// 而账号本身完全健康（只是被误伤）。
+				//
+				// 修法：5xx 走 NoteTransportError（只把该出口/账号短暂摘除，不累计
+				// errCount、不触发 10min 硬冷却），保住粘性 → 保住缓存 → 预填快 →
+				// 自然少超时。errCount 只留给「账号真的坏了」的场景（会话失效/权益不足）。
+				if kind == upstream.ErrServer {
+					recTerminalReason = "upstream_5xx"
+					log.Printf("chat_stream uid=%s: 上游 5xx (%d，服务端过载，软冷却不换号): %s",
+						acct.UID, status, truncateStr(strings.TrimSpace(string(respBody)), 200))
+					h.cfg.Pool.NoteUpstreamOverload(acct.UID, h.cfg.SoftCooldown,
+						fmt.Sprintf("upstream %d（服务端过载）", status))
+				} else {
+					h.cfg.Pool.NoteError(acct.UID, h.cfg.ErrThreshold, h.cfg.ErrCooldown)
+				}
 				lastErr = &upstream.Error{Kind: kind, Status: status, Msg: string(respBody)}
 				continue
 			}
@@ -863,10 +946,13 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 			case streamErr != nil && clientGone(r):
 				// 下游断开导致的读/写失败：不是上游流故障，单独记「客户端取消」。
 				canceledStream = true
+				recTerminalReason = "client_gone"
 				record("canceled", "客户端断开（下游取消）: "+shortErr(streamErr))
 			case idleW != nil && idleW.Killed() && streamErr != nil:
+				recTerminalReason = "idle_kill"
 				streamErrMsg = fmt.Sprintf("上游流内冻结（%v 无新事件，看门狗断流）: %v", h.cfg.StreamIdleTimeout, shortErr(streamErr))
 			case streamErr != nil:
+				recTerminalReason = "stream_error"
 				streamErrMsg = "上游流中断: " + shortErr(streamErr)
 			}
 			if canceledStream {
@@ -878,6 +964,7 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 					writeSSETerminalError(sw, streamErrMsg)
 				}
 			} else {
+				recTerminalReason = "ok"
 				record("ok", "")
 			}
 			h.noteModelOK(configName)

@@ -55,9 +55,16 @@ type Status struct {
 
 	// TransportDown = 该账号出口（代理/网络）处于临时隔离窗口（见 NoteTransportError）。
 	// 与账号健康无关：仅表示"现在别用这个出口"，不累计 errCount、不写 state.json。
-	TransportDown     bool       `json:"transport_down,omitempty"`
-	TransportReason   string     `json:"transport_reason,omitempty"`
-	TransportUntil    time.Time  `json:"transport_until,omitempty"`
+	TransportDown   bool      `json:"transport_down,omitempty"`
+	TransportReason string    `json:"transport_reason,omitempty"`
+	TransportUntil  time.Time `json:"transport_until,omitempty"`
+
+	// SoftCooling = 软冷却（429/404/上游 5xx 服务端过载）窗口内。
+	// 与 Cooling（硬冷却：连续错误/plan 权益不足）区别：软冷却只降优先级，
+	// 账号仍可用、粘性仍能选中它（保 Trae 提示词缓存）。
+	SoftCooling       bool       `json:"soft_cooling,omitempty"`
+	SoftReason        string     `json:"soft_reason,omitempty"`
+	SoftUntil         time.Time  `json:"soft_until,omitempty"`
 	LastCheckinAt     int64      `json:"last_checkin_at,omitempty"`     // 最近一次签到结果时间（unix 秒）
 	LastCheckinStatus string     `json:"last_checkin_status,omitempty"` // claimed/already/checkin_off/error...
 	Packs             []PackInfo `json:"packs,omitempty"`               // 最近一次刷到的积分包快照（到期日历用）
@@ -84,6 +91,12 @@ type entry struct {
 	until    time.Time
 	errCount int
 	expireAt int64 // 最近过期包（unix 秒）；0 = 未知
+	// softUntil：软冷却（429/404/上游 5xx 服务端过载）到期时间。与 until（硬冷却：
+	// 连续错误/plan 权益不足）分开：软冷却只表示「暂时不优先选它」，
+	// **不表示不能用**——会话粘性仍应优先返回该账号，以保住 Trae 提示词缓存
+	// （换号 = 缓存冷 = 预填从 11s 变成 300s+）。硬冷却才真正排除该账号。
+	softUntil  time.Time
+	softReason string
 	// 出口/网络临时隔离（内存态，不落盘）：代理不可达、连接被重置等导致的一次失败。
 	transportUntil  time.Time
 	transportReason string
@@ -109,6 +122,26 @@ func (e *entry) healthy(now time.Time) bool {
 		return false
 	}
 	// 出口故障临时隔离：不惩罚账号，但窗口内不参与选号（避免反复选中同一个坏出口）。
+	if !e.transportUntil.IsZero() && now.Before(e.transportUntil) {
+		return false
+	}
+	return true
+}
+
+// stickyEligible 粘性可用性：硬冷却/禁用/出口隔离 → 不可用；
+// 仅处于**软冷却**（429/404/上游 5xx）→ 仍可用（粘性优先，保住提示词缓存）。
+// 2026-12-11：原实现用 healthy() 把软冷却账号直接判为不可用，导致
+// 上游一次 504 → 账号软冷却 → 粘性断链 → 换号 → 缓存全冷 → 预填更慢
+// → 更容易再 504 的正反馈。
+func (e *entry) stickyEligible(now time.Time) bool {
+	if e.disabled || !e.enabled {
+		return false
+	}
+	// 硬冷却（连续错误/plan 权益不足）仍排除：这类账号确实有问题。
+	if !e.until.IsZero() && now.Before(e.until) {
+		return false
+	}
+	// 出口隔离仍排除：换个出口比换账号更对症。
 	if !e.transportUntil.IsZero() && now.Before(e.transportUntil) {
 		return false
 	}
@@ -147,7 +180,12 @@ type Pool struct {
 const (
 	// stickyTTL 粘性绑定的空闲有效期：每次命中都会续期；会话闲置超过该时长后
 	// 自然解绑，避免无限增长和「旧会话永远锁死一个账号」。
-	stickyTTL = 30 * time.Minute
+	//
+	// 2026-12-11：30min → 4h。理由：Trae 的提示词缓存按账号隔离且有存活期，
+	// 绑定存活时间太短会让同一会话反复冷启动（实测缓存命中 p90 11~15s，
+	// 冷启动 400K+ 需全量预填可达 300s+）。拉长到 4h 让一个工作日的
+	// agent 会话基本全程命中同一账号。
+	stickyTTL = 4 * time.Hour
 	// stickyGCFloor 触发过期清理的条目下限，避免每个请求都全表扫描。
 	stickyGCFloor = 1024
 )
@@ -263,7 +301,9 @@ func (p *Pool) PickSticky(key string, tried map[string]bool) *auth.Auth {
 	defer p.mu.Unlock()
 	if key != "" {
 		if se, ok := p.sticky[key]; ok && now.Before(se.until) {
-			if e, ok := p.byUID[se.uid]; ok && (tried == nil || !tried[se.uid]) && e.healthy(now) {
+			// 用 stickyEligible（而非 healthy）：仅处于软冷却的账号仍可被粘性选中，
+			// 保住 Trae 提示词缓存；硬冷却/禁用/出口隔离才排除。
+			if e, ok := p.byUID[se.uid]; ok && (tried == nil || !tried[se.uid]) && e.stickyEligible(now) {
 				p.sticky[key] = stickyEntry{uid: se.uid, until: now.Add(stickyTTL)}
 				return e.a
 			}
@@ -281,13 +321,32 @@ func (p *Pool) PickSticky(key string, tried map[string]bool) *auth.Auth {
 }
 
 // pickLocked 选号核心（调用方持锁）。
+//
+// 两轮选择（2026-12-11）：
+//
+//	第一轮：只考虑**非软冷却**的健康账号（优先用没在冷却里的，保住分流公平性）。
+//	第一轮为空时：第二轮允许**软冷却**账号（只有软冷却可用时宁可复用也不报
+//	all accounts unavailable；软冷却本身只是「暂时不优先」）。
 func (p *Pool) pickLocked(tried map[string]bool, now time.Time) *auth.Auth {
+	// 第一轮：完全健康的账号（排除软冷却）。
+	if a := p.pickBy(tried, now, false); a != nil {
+		return a
+	}
+	// 第二轮：只有软冷却账号可用时，退而求其次。
+	return p.pickBy(tried, now, true)
+}
+
+// pickBy 在候选账号中选一个；allowSoft=true 时允许处于软冷却的账号。
+func (p *Pool) pickBy(tried map[string]bool, now time.Time, allowSoft bool) *auth.Auth {
 	var best *entry
 	for uid, e := range p.byUID {
 		if tried != nil && tried[uid] {
 			continue
 		}
 		if !e.healthy(now) {
+			continue
+		}
+		if !allowSoft && !e.softUntil.IsZero() && now.Before(e.softUntil) {
 			continue
 		}
 		if best == nil || expireFirst(e, best, now) {
@@ -468,6 +527,15 @@ func (p *Pool) Cooldown(uid string, kind CoolKind, d time.Duration, reason strin
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	if e, ok := p.byUID[uid]; ok {
+		// 软冷却（429/404/上游 5xx）走 softUntil：只降优先级，不硬性排除，
+		// 会话粘性仍能选中它（保 Trae 提示词缓存）。硬冷却才写 until。
+		if kind == CoolSoft {
+			e.softUntil = time.Now().Add(d)
+			e.softReason = reason
+			e.errCount = 0
+			p.saveLocked()
+			return
+		}
 		e.until = time.Now().Add(d)
 		e.reason = reason
 		e.errCount = 0
@@ -526,6 +594,9 @@ func (p *Pool) NoteSuccess(uid string) {
 		e.errCount = 0
 		e.transportUntil = time.Time{}
 		e.transportReason = ""
+		// 成功即解除软冷却：上游恢复后不应让该账号长期处于降权状态。
+		e.softUntil = time.Time{}
+		e.softReason = ""
 		e.notePickLocked(time.Now())
 	}
 }
@@ -544,6 +615,52 @@ func (p *Pool) NoteTransportError(uid string, d time.Duration, reason string) {
 		e.transportUntil = time.Now().Add(d)
 		e.transportReason = reason
 	}
+}
+
+// NoteUpstreamOverload 记录一次「上游服务端过载」（上游 5xx，如前置 CDN 的 504）。
+//
+// 与 NoteTransportError 的区别很关键：
+//   - NoteTransportError：出口/网络坏了 → **硬摘除**该账号（换代理可能就好了）。
+//   - NoteUpstreamOverload：上游服务端繁忙 → 账号和出口都没问题，
+//     换账号只会让 Trae 提示词缓存冷掉、预填更慢（正反馈）。
+//
+// 所以这里只做**软冷却**（降优先级，不硬排除）：会话粘性仍能选中该账号，
+// 保住缓存；非粘性请求则优先去别的账号分流。
+func (p *Pool) NoteUpstreamOverload(uid string, d time.Duration, reason string) {
+	if d <= 0 {
+		d = 60 * time.Second
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if e, ok := p.byUID[uid]; ok {
+		e.softUntil = time.Now().Add(d)
+		e.softReason = reason
+		e.errCount = 0
+	}
+	p.saveLocked()
+}
+
+// IsStickyEligible 报告该账号当前是否可被会话粘性选中（仅软冷却仍算可用）。
+// 供回归测试与面板查询使用。
+func (p *Pool) IsStickyEligible(uid string, now time.Time) bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	e, ok := p.byUID[uid]
+	if !ok {
+		return false
+	}
+	return e.stickyEligible(now)
+}
+
+// IsSoftCooling 报告该账号当前是否处于软冷却（降优先级但仍可用）。
+func (p *Pool) IsSoftCooling(uid string, now time.Time) bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	e, ok := p.byUID[uid]
+	if !ok {
+		return false
+	}
+	return !e.softUntil.IsZero() && now.Before(e.softUntil)
 }
 
 // SetCheckin 记录最近一次签到结果（面板展示：一眼看出哪个账号今天没签/失败）。
@@ -611,6 +728,9 @@ func (p *Pool) statusOf(uid string, e *entry) Status {
 		TransportDown:     !e.transportUntil.IsZero() && now.Before(e.transportUntil),
 		TransportReason:   e.transportReason,
 		TransportUntil:    e.transportUntil,
+		SoftCooling:       !e.softUntil.IsZero() && now.Before(e.softUntil),
+		SoftReason:        e.softReason,
+		SoftUntil:         e.softUntil,
 		LastCheckinAt:     e.lastCheckinAt,
 		LastCheckinStatus: e.lastCheckin,
 		Packs:             e.packs,

@@ -196,11 +196,16 @@ func TestList(t *testing.T) {
 			s2 = s
 		}
 	}
-	if s1.Credits != 42 || s1.Nickname != "nick1" || s1.Disabled || s1.Cooling {
+	if s1.Credits != 42 || s1.Nickname != "nick1" || s1.Disabled || s1.Cooling || s1.SoftCooling {
 		t.Errorf("s1=%+v", s1)
 	}
-	if !s2.Cooling || s2.Reason != "429" {
+	// 软冷却不再写 Cooling（那是硬冷却），改用 SoftCooling/SoftReason 表达
+	// （2026-12-11：软冷却只降优先级，账号仍可用、粘性仍能选中它）。
+	if !s2.SoftCooling || s2.SoftReason != "429" {
 		t.Errorf("s2=%+v", s2)
+	}
+	if s2.Cooling {
+		t.Errorf("soft cooldown must not set hard Cooling flag: s2=%+v", s2)
 	}
 }
 
@@ -394,7 +399,11 @@ func TestPickStickyReusesAccount(t *testing.T) {
 	}
 }
 
-func TestPickStickyFailsOverWhenCooling(t *testing.T) {
+// 软冷却（CoolSoft）语义变更（2026-12-11）：
+// 软冷却只表示「暂时不优先选它」，**不表示不能用**——会话粘性仍应返回该账号，
+// 以保住 Trae 提示词缓存（换号 = 缓存冷 = 预填从 11s 变 300s+）。
+// 硬冷却（CoolErr / CoolPlan）才真正排除该账号。
+func TestPickStickySoftCooldownKeepsAccount(t *testing.T) {
 	p := New("")
 	p.Add(&auth.Auth{UID: "u1"})
 	p.Add(&auth.Auth{UID: "u2"})
@@ -404,10 +413,17 @@ func TestPickStickyFailsOverWhenCooling(t *testing.T) {
 	if first == nil || first.UID != "u1" {
 		t.Fatalf("first pick=%+v want u1", first)
 	}
+	// 软冷却：粘性仍应留在 u1（保缓存），而不是跳到 u2。
 	p.Cooldown("u1", CoolSoft, time.Hour, "429")
 	second := p.PickSticky("conv-1", nil)
-	if second == nil || second.UID != "u2" {
-		t.Fatalf("after cooldown pick=%+v want u2", second)
+	if second == nil || second.UID != "u1" {
+		t.Fatalf("soft cooldown must keep sticky account, got %+v want u1", second)
+	}
+	// 硬冷却：才真正换号。
+	p.Cooldown("u1", CoolErr, time.Hour, "consecutive errors")
+	third := p.PickSticky("conv-1", nil)
+	if third == nil || third.UID != "u2" {
+		t.Fatalf("hard cooldown must fail over, got %+v want u2", third)
 	}
 	// 冷却解除后仍粘在新账号上，避免来回跳号把缓存打散。
 	if got := p.PickSticky("conv-1", nil); got == nil || got.UID != "u2" {

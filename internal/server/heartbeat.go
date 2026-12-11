@@ -69,10 +69,25 @@ func runHeartbeat(w http.ResponseWriter, done <-chan struct{}) {
 	}
 }
 
-// writeSSETerminalError SSE 头已提交后的终态报错。写两条 data（裸错误字符串 + OpenAI
-// 错误对象，兼容只认 data: 的 SDK）+ [DONE]；单次 Write 保证不被心跳打断。
+// writeSSETerminalError SSE 头已提交后的终态报错。
+//
+// 协议约束（2026-12-11 对齐 new-api rc.49 实测）：
+// 下游 new-api 的流扫描器对每一行 data: 帧都无条件 json.Unmarshal 到
+// dto.ChatCompletionsStreamResponse（该结构体只有 id/object/created/model/
+// system_fingerprint/choices/usage 六个字段，**没有 error 字段**）。
+// 于是：
+//   - data: "错误字符串"  → 反序列化目标是 struct 而实参是 string
+//     → panic 级错误 "json: cannot unmarshal string into Go value of type
+//     dto.ChatCompletionsStreamResponse"；真实原因（上游 504 / 首字节超时）
+//     被这个二次错误彻底掩盖，客户端只看到一个无法理解的解析失败。
+//   - data: {"error":{...}} → 结构体无 error 字段，json 忽略未知字段 →
+//     **解析成功**，帧内容被原样透传给客户端；new-api 侧不报错，
+//     语义由客户端（OpenAI 兼容 SDK）识别 error 对象后自行处理。
+//
+// 因此终态只发一帧「OpenAI 错误对象」，不再发裸字符串帧，也不再发
+// event: error 行（new-api 扫描器对非 data: 前缀的行直接丢弃，发了无意义）。
+// 单次 Write 保证与心跳不交错。
 func writeSSETerminalError(w io.Writer, msg string) {
-	msgRaw, _ := json.Marshal(msg)
 	payload, _ := json.Marshal(map[string]any{
 		"error": map[string]any{
 			"message": msg,
@@ -81,9 +96,6 @@ func writeSSETerminalError(w io.Writer, msg string) {
 		},
 	})
 	var buf []byte
-	buf = append(buf, []byte("event: error\ndata: ")...)
-	buf = append(buf, msgRaw...)
-	buf = append(buf, '\n', '\n')
 	buf = append(buf, []byte("data: ")...)
 	buf = append(buf, payload...)
 	buf = append(buf, '\n', '\n')
