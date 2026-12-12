@@ -111,8 +111,17 @@ func TestTerminalErrorCarriesRealReason(t *testing.T) {
 	h.ServeHTTP(rec, req)
 
 	body := rec.Body.String()
+	// 空账号池 → 真实原因就是「无可用账号」，所以这里的
+	// 「all accounts unavailable (cooling/disabled)」文案是**准确**的。
+	//
+	// 注意（2026-12-11 六次复查）：文案前缀现在**按真实原因变化**——
+	// header_timeout / transport_error 时不会再写 cooling/disabled（那会误导）。
+	// 本用例专门锁「无账号」这个分支。
 	if !strings.Contains(body, "all accounts unavailable") {
-		t.Fatalf("terminal error should carry the real reason, got %q", body)
+		t.Fatalf("empty pool should report all accounts unavailable, got %q", body)
+	}
+	if !strings.Contains(body, `"code":"no_healthy_account"`) {
+		t.Fatalf("empty pool error code should be no_healthy_account, got %q", body)
 	}
 	if !strings.Contains(body, `"type":"api_error"`) {
 		t.Fatalf("want api_error type, got %q", body)
@@ -124,7 +133,7 @@ func TestTerminalErrorCarriesRealReason(t *testing.T) {
 //
 // 旧版：rotateBudget == HeaderTimeout(300s) == TimeoutSeconds(300s)
 //      → 第一跳等满 300s 后 `time.Now().After(rotateDeadline)` 成立 → 直接 break。
-// 现版：预算 = 单次超时的 2.5 倍，保证至少能真正换号 1~2 次。
+// 现版：rotateBudget(470s) > headerTimeout(300s)，且 ≤ 总预算(480s)，保证同号重试能真正执行。
 // ---------------------------------------------------------------------------
 
 func TestRotateBudgetExceedsSingleHeaderTimeout(t *testing.T) {
@@ -134,18 +143,18 @@ func TestRotateBudgetExceedsSingleHeaderTimeout(t *testing.T) {
 	// 而 rotateBudget 也是 300s → 第一跳烧光预算，轮换形同虚设）。
 	//
 	// 现版（v1.7.5，review 二次/三次复查后）的要求是**四者互相约束**：
-	//   ① headerTimeout(280s) < relayBudget(450s)
+	//   ① headerTimeout(300s) < relayBudget(480s)
 	//      ← 等头超时必须在总预算内
-	//   ② rotateBudget(440s) > headerTimeout(280s)
-	//      ← **关键**：否则首次等头超时(280s)后，下一轮迭代的
+	//   ② rotateBudget(470s) > headerTimeout(300s)
+	//      ← **关键**：否则首次等头超时后，下一轮迭代的
 	//        `time.Now().After(rotateDeadline)` 立即成立 → 直接 break
 	//        → 同账号重试根本不会执行（review 二次复查 P0#1）
-	//   ③ relayBudget ≤ 下游 new-api 的 RELAY_TIMEOUT
+	//   ③ relayBudget < 下游 new-api 的 RELAY_TIMEOUT（必须**严格小于**）
 	//      ← 否则 new-api 先断连、终态帧送不出去。
 	//      ⚠️ 这条**不再硬编码 400s**：下游墙是可配的（new-api 那边要同步调大），
 	//      由 validateBudgets 用**实际配置**在启动期校验。
-	//   ④ relayBudget - headerTimeout >= 90s
-	//      ← 重试窗口要覆盖实测首字节 p90=92s（review 二次复查 P0#3）
+	//   ④ relayBudget - headerTimeout >= minRetryWindow(180s)
+	//      ← 重试窗口要覆盖实测首字节 p95=163s（review 二次复查 P0#3）
 	//   ⑤ rotateBudget ≤ relayBudget
 	//
 	// 这些由 init() 的 panic 断言在启动期保证，且由 validateBudgets 用
@@ -160,14 +169,14 @@ func TestRotateBudgetExceedsSingleHeaderTimeout(t *testing.T) {
 	if rotateBudget > relayBudget {
 		t.Fatalf("rotateBudget(%v) must be <= relayBudget(%v)", rotateBudget, relayBudget)
 	}
-	// 重试窗口必须覆盖实测首字节 p90(92s)，否则慢首字节的重试会再次失败。
-	if relayBudget-headerTimeout < 90*time.Second {
-		t.Fatalf("retry window relayBudget(%v)-headerTimeout(%v)=%v must be >= 90s (measured p90 first-byte = 92s)",
-			relayBudget, headerTimeout, relayBudget-headerTimeout)
+	// 重试窗口必须 ≥ minRetryWindow（覆盖实测首字节 p95=163s），否则慢首字节的重试会再次失败。
+	if relayBudget-headerTimeout < minRetryWindow {
+		t.Fatalf("retry window relayBudget(%v)-headerTimeout(%v)=%v must be >= %v (measured p95 first-byte = 163s)",
+			relayBudget, headerTimeout, relayBudget-headerTimeout, minRetryWindow)
 	}
-	// 总预算必须覆盖实测 duration max=393s（否则正常长流被截断）。
-	if relayBudget < 400*time.Second {
-		t.Fatalf("relayBudget(%v) must cover the measured duration max=393s", relayBudget)
+	// 总预算必须覆盖实测 duration max=395s（否则正常长流被截断）。
+	if relayBudget < 395*time.Second {
+		t.Fatalf("relayBudget(%v) must cover the measured duration max=395s", relayBudget)
 	}
 }
 

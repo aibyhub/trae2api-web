@@ -20,7 +20,7 @@
 //     所以终态必须额外发一个**标准 chunk**（错误文本放 delta.content），
 //     让客户端必定看见错误，且 new-api 能正常解析（不再是 unmarshal 错误）。
 //
-//  5. [P1] 预算体系必须自洽：relayBudget < 下游 new-api 的 RELAY_TIMEOUT(400s)，
+//  5. [P1] 预算体系必须自洽：relayBudget < 下游 new-api 的 RELAY_TIMEOUT（当前 600s），
 //     否则下游先断连、终态帧送不出去。
 //
 // 本文件全部是 **handler 级**（真实 pool + fake upstream）测试——
@@ -454,15 +454,18 @@ func TestTerminalReasonReflectsRealCause(t *testing.T) {
 // ---------------------------------------------------------------------------
 // 锁 7 [P1#2]：启动期必须用**实际配置**校验预算体系。
 //
-// review P1#2：之前的 init() 只断言编译期常量，而真正生效的首字节超时来自
+// review P1#2：之前的 init() 只断言编译期常量，而真正生效的等头超时来自
 // cfg.Upstream.TimeoutSeconds（可被 TW2A_TIMEOUT_SECONDS 覆盖）。
-// 线上若注入 300s，init() 照样通过，但 280/360/4min 这套预算已失效。
+// 线上若注入旧值，init() 照样通过，但当前这套预算已失效。
+//
+// review 四次复查补充：还必须**拒绝过时的配置组合**（如旧的 280/450，
+// 重试窗口只有 170s，覆盖不到实测 p95=163s 的需求 —— 见 minRetryWindow）。
 // ---------------------------------------------------------------------------
 
 func TestValidateBudgetsRejectsOversizedHeaderTimeout(t *testing.T) {
-	// 正常值（280s）→ 通过
-	if err := validateBudgets(280*time.Second, 0, 0, 0); err != nil {
-		t.Fatalf("280s must be accepted: %v", err)
+	// 当前默认值（300/480/470，下游 600）→ 通过
+	if err := validateBudgets(headerTimeout, relayBudget, rotateBudget, 600*time.Second); err != nil {
+		t.Fatalf("当前默认预算必须通过: %v", err)
 	}
 	// 未注入（测试场景）→ 跳过
 	if err := validateBudgets(0, 0, 0, 0); err != nil {
@@ -476,18 +479,23 @@ func TestValidateBudgetsRejectsOversizedHeaderTimeout(t *testing.T) {
 	if err := validateBudgets(headerTimeout, 0, headerTimeout, 0); err == nil {
 		t.Fatal("headerTimeout == rotateBudget must be rejected")
 	}
-	// 重试窗口 < 90s → 拒绝（实测首字节 p90=92s）
-	if err := validateBudgets(400*time.Second, 450*time.Second, 440*time.Second, 0); err == nil {
-		t.Fatal("retry window < 90s must be rejected")
+	// 重试窗口 < minRetryWindow → 拒绝
+	if err := validateBudgets(400*time.Second, 500*time.Second, 490*time.Second, 0); err == nil {
+		t.Fatal("retry window < minRetryWindow must be rejected")
+	}
+	// ⚠️ 过时配置 280/450/440（重试窗口只有 170s < 180s）→ 必须拒绝，
+	// 否则线上仍会跑着覆盖不到 p95 的预算。
+	if err := validateBudgets(280*time.Second, 450*time.Second, 440*time.Second, 600*time.Second); err == nil {
+		t.Fatal("过时的 280/450/440 组合必须被拒绝（重试窗口 170s < 180s）")
 	}
 	// ⚠️ 跨进程耦合：总预算 >= 下游 new-api 的 RELAY_TIMEOUT → 拒绝
 	// （否则 new-api 先断连、终态帧送不出去）。
-	if err := validateBudgets(280*time.Second, 450*time.Second, 440*time.Second, 400*time.Second); err == nil {
+	if err := validateBudgets(headerTimeout, relayBudget, rotateBudget, 400*time.Second); err == nil {
 		t.Fatal("relayBudget >= downstream RELAY_TIMEOUT must be rejected")
 	}
 	// 下游墙够大 → 通过
-	if err := validateBudgets(280*time.Second, 450*time.Second, 440*time.Second, 600*time.Second); err != nil {
-		t.Fatalf("450s budget with 600s downstream wall must be accepted: %v", err)
+	if err := validateBudgets(headerTimeout, relayBudget, rotateBudget, 600*time.Second); err != nil {
+		t.Fatalf("480s budget with 600s downstream wall must be accepted: %v", err)
 	}
 }
 

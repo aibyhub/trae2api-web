@@ -25,7 +25,7 @@ type Config struct {
 	// RelayBudgetSeconds 请求总耗时上限（秒，env TW2A_RELAY_BUDGET_SECONDS）。
 	//
 	// ⚠️ 必须 < 下游 new-api 的 RELAY_TIMEOUT（否则 new-api 先断连、
-	// 终态帧发不出去）。默认 450s：覆盖生产实测 duration max=393s。
+	// 终态帧发不出去）。默认 480s：覆盖生产实测 duration max=395s。
 	// 调大本值时**必须同步调大 new-api 的 RELAY_TIMEOUT**。
 	RelayBudgetSeconds int `json:"relay_budget_seconds"`
 	// DownstreamRelayTimeoutSeconds 下游 new-api 的 RELAY_TIMEOUT（秒，
@@ -65,19 +65,17 @@ type Config struct {
 		// 3859 次统计），不是首字节耗时。拉生产 v1.7.4 的首字节实测
 		// （191 个成功样本）后：
 		//
-		//	first_byte_ms p50=4.6s p90=92s p95=172s p99=275s max=290s
-		//	duration_ms  p50=8.2s p90=79s p95=122s p99=246s max=393s
-		//
+		//	first_byte_ms p50=4s p75=10s p90=105s p95=163s p99=239s max=296s
 		// → 150s 会把 **p95 以上的成功请求（约 5~10%）全部误杀**；
 		// → 历史上那「152 次 timeout awaiting response headers」正是 120s 阈值
 		//   误杀「慢但会成」的记录。
-		// 故取 280s：覆盖实测 p99(275s) 全覆盖、max(290s) 的 96%，
-		// 只把真正的「已死」（首字节 >280s）当超时。
+		// 故取 300s：覆盖实测 max(296s)，实测 >300s 的样本为 0 个，
+		// 只把真正的「已死」（首字节 >300s）当超时。
 		//
-		// 必须与 handler 的总预算（relayBudget 360s）自洽：首次尝试 280s
-		// + 重试配额 60s = 340s < 360s。
+		// 必须与 handler 的总预算（relayBudget 480s）自洽：
+		// 首次尝试 300s + 重试窗口 180s = 480s，且 180s > 实测首字节 p95(163s)。
 		// handler 启动期会拿**本值**校验，不合法直接拒绝启动（见 server.validateBudgets）。
-		TimeoutSeconds int `json:"timeout_seconds"` // 280
+		TimeoutSeconds int `json:"timeout_seconds"` // 300
 		// StreamIdleTimeoutSeconds 上游 SSE 流「读空闲看门狗」：连续 N 秒读不到
 		// 任何新字节 → 主动断流按错误终态（2026-10-22：流内冻结实拍 44 分钟）。
 		// 0 = 默认 120；大 context 正常预填 ≤30s 出首事件，不误杀。
@@ -127,7 +125,7 @@ func Default() *Config {
 	// demote/replace 保留为可选模式（简单工具类调用方可用）。
 	c.Prompt.Mode = "auto"
 	c.SanitizeFingerprints = true
-	c.Upstream.TimeoutSeconds = 280
+	c.Upstream.TimeoutSeconds = 300
 	c.LogRetentionDays = 90
 	c.CallRetentionMB = 1536
 	c.MaxBodyMB = 48
@@ -264,7 +262,7 @@ func applyEnv(c *Config) {
 		}
 	}
 	// 请求总预算（秒）。必须 < 下游 new-api 的 RELAY_TIMEOUT。
-	// 0 = 用代码默认（450s，覆盖实测 duration max=393s）。
+	// 0 = 用代码默认（480s，覆盖实测 duration max=395s）。
 	if v := os.Getenv("TW2A_RELAY_BUDGET_SECONDS"); v != "" {
 		if n, err := strconv.Atoi(v); err == nil && n > 0 {
 			c.RelayBudgetSeconds = n
@@ -299,7 +297,7 @@ func (c *Config) normalize() error {
 		c.Cooldown.ErrThresh = 3
 	}
 	if c.Upstream.TimeoutSeconds <= 0 {
-		c.Upstream.TimeoutSeconds = 280
+		c.Upstream.TimeoutSeconds = 300
 	}
 	if c.Upstream.StreamIdleTimeoutSeconds <= 0 {
 		c.Upstream.StreamIdleTimeoutSeconds = 120

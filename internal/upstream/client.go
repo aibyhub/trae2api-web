@@ -689,10 +689,22 @@ func (c *Client) ChatStreamWithRateLimit(ctx context.Context, a *auth.Auth, body
 	}
 	resp, err := hc.Do(req)
 	if err != nil {
-		if ctx.Err() != nil {
-			// 下游断开（客户端取消/超时）→ context canceled：不是出口故障，日志分开记。
+		// 区分三种情况（2026-12-11 review 五次复查）：
+		//
+		// 之前只要 ctx.Err() != nil 就打成「client gone」——但**本服务的
+		// attempt 预算 deadline**（context.WithTimeout）也会让 ctx.Err() 非空，
+		// 于是「服务端预算耗尽」被误报成「客户端断开」，排障时方向完全错
+		// （会去查下游客户端/网络，而真实原因是本服务自己掐的）。
+		//
+		//   - DeadlineExceeded → 本服务的 attempt 预算耗尽（等响应头超时）
+		//   - Canceled         → 下游客户端断开/取消
+		//   - 其他              → 真出口/网络故障
+		switch ctx.Err() {
+		case context.DeadlineExceeded:
+			log.Printf("chat_stream uid=%s: attempt 预算耗尽（等响应头超时，非客户端断开）: %v", a.UID, err)
+		case context.Canceled:
 			log.Printf("chat_stream uid=%s: client gone: %v", a.UID, err)
-		} else {
+		default:
 			log.Printf("chat_stream uid=%s: transport error: %v", a.UID, err)
 		}
 		return nil, 0, nil, err, RateLimitInfo{}
