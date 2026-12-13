@@ -767,10 +767,14 @@ function deltaBadge(cur, prv){
 function renderUsage(d){
   const t = d.totals || {};
   const pt = d.prev_totals || {};
-  const succRate = t.requests ? 100*(t.requests-(t.fails||0))/t.requests : 100;
+  // 成功率分母排除「取消」：客户端主动断开不是失败，也不是成功。
+  const cx = t.canceled||0;
+  const denom = Math.max(0, t.requests - cx);
+  const succRate = denom ? 100*(denom-(t.fails||0))/denom : 100;
   document.getElementById('usageStats').innerHTML =
     '<div class="stat"><div class="v">'+fmt(t.requests)+deltaBadge(t.requests, pt.requests)+'</div><div class="k">请求'+(d.window_hours?'（近 '+d.window_hours+'h）':'（全部）')+'</div></div>'
     + '<div class="stat"><div class="v" style="color:'+(t.fails?'var(--bad)':'var(--ok)')+'">'+fmt(t.fails||0)+deltaBadge(t.fails||0, pt.fails)+'</div><div class="k">失败（成功率 '+(succRate).toFixed(1)+'%）</div></div>'
+    + '<div class="stat" title="客户端/下游主动断开（用户点停止、关页面、new-api 超时取消）。不计入失败率，仅作参考。"><div class="v" style="color:'+(cx?'var(--warn)':'var(--dim)')+'">'+fmt(cx)+'</div><div class="k">取消（客户端断开）</div></div>'
     + '<div class="stat" title="输入 tokens：'+fmt(t.prompt_tokens)+'"><div class="v">'+fmtTok(t.prompt_tokens)+'</div><div class="k">输入 tokens'+(t.total_tokens?'（占 '+(t.prompt_tokens/t.total_tokens*100).toFixed(0)+'%）':'')+'</div></div>'
     + '<div class="stat" title="缓存命中 tokens：'+fmt(t.cache_read||0)+'"><div class="v" style="color:'+(t.cache_read?'var(--ok)':'var(--dim)')+'">'+fmtTok(t.cache_read||0)+'</div><div class="k">缓存命中 tokens'+(t.prompt_tokens?'（占 '+(t.cache_read/t.prompt_tokens*100).toFixed(0)+'%）':'')+'</div></div>'
     + '<div class="stat" title="输出 tokens：'+fmt(t.completion_tokens)+'"><div class="v">'+fmtTok(t.completion_tokens)+'</div><div class="k">输出 tokens'+(t.total_tokens?'（占 '+(t.completion_tokens/t.total_tokens*100).toFixed(0)+'%）':'')+'</div></div>'
@@ -849,7 +853,8 @@ function renderUsageGroups(){
   const modelSel = document.getElementById('usageModelSel');
   const modelFilter = modelSel ? modelSel.value : '';
   const groups = document.getElementById('usageGroups');
-  const es = (d.entries||[]).filter(e=>(!failOnly || e.status!=='ok') && (!modelFilter || (e.model||'-')===modelFilter));
+  // 「仅失败」只筛真失败；取消是正常收尾，不算失败。
+  const es = (d.entries||[]).filter(e=>(!failOnly || e.status==='error') && (!modelFilter || (e.model||'-')===modelFilter));
   if(!es.length){
     groups.innerHTML = '<div class="muted" style="padding:14px">'
       + (failOnly && (d.entries||[]).length ? '该时间窗内无失败请求（可取消「仅失败」查看全部）。' : '') + '</div>';
@@ -869,8 +874,10 @@ function renderUsageGroups(){
     usagePage[uid] = Math.min(usagePage[uid]||0, pages-1);
     const p = usagePage[uid];
     const rows = list.slice(p*usagePageSize, (p+1)*usagePageSize).map(e=>{
-      const fail = e.status !== 'ok';
-      const st = fail ? '<span class="log-err">失败</span>' : '<span class="log-ok">成功</span>';
+      const st = e.status==='error' ? '<span class="log-err">失败</span>'
+        : (e.status==='canceled' ? '<span style="color:var(--warn)">取消</span>'
+        : '<span class="log-ok">成功</span>');
+      const fail = e.status === 'error';
       const day = e.day || new Date(e.ts).toISOString().slice(0,10);
       window._detailRows.push({ts:e.ts, uid:e.uid||'', day:day});
       const detailBtn = '<button class="btn sm" onclick="showUsageDetailRow('+(window._detailRows.length-1)+')">明细</button>';
@@ -883,7 +890,7 @@ function renderUsageGroups(){
         + '<td class="mono num" title="合计 tokens：'+fmt(e.total_tokens)+'">'+fmtTok(e.total_tokens)+'</td>'
         + '<td class="mono num" title="估算消耗：'+fmt2(e.cost)+'">'+fmtCred(e.cost)+'</td>'
         + '<td class="mono num">'+fmtMs(e.duration_ms)+'</td>'
-        + '<td>'+st+(fail?'<div class="mono" style="max-width:340px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap" title="'+esc(e.error||'')+'">'+esc(e.error||'')+'</div>':'')+'</td>'
+        + '<td>'+st+((e.status==='error'||e.status==='canceled')&&e.error?'<div class="mono" style="max-width:340px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap" title="'+esc(e.error||'')+'">'+esc(e.error||'')+'</div>':'')+'</td>'
         + '<td>'+detailBtn+'</td>'
         + '</tr>';
     }).join('');
@@ -894,11 +901,12 @@ function renderUsageGroups(){
         + '<button class="btn sm" onclick="usagePageShift(\''+(uid)+'\',1)">下一页</button>'
         + '</div>'
       : '';
-    const hasFail = list.some(e=>e.status!=='ok');
+    // 徽标变黄只表示「有需要看的行」：失败或取消都算，不代表失败数。
+    const hasIssue = list.some(e=>e.status!=='ok');
     return '<details class="panel" style="padding:0;overflow:hidden"'+(accOrder.length<=3?' open':'')+'>'
       + '<summary style="cursor:pointer;padding:14px 18px;display:flex;align-items:center;gap:10px;user-select:none">'
       + '<b>'+esc(label)+'</b><span class="muted mono">'+esc(uid||'(无 uid)')+'</span>'
-      + badge(fmt(list.length)+' 行', hasFail?'b-warn':'b-dim') + '</summary>'
+      + badge(fmt(list.length)+' 行', hasIssue?'b-warn':'b-dim') + '</summary>'
       + '<div class="tblwrap" style="border-radius:0;border:none"><table class="accts"><thead><tr>'
       + '<th>时间</th><th>模型</th><th class="num">输入</th><th class="num">缓存命中</th><th class="num">输出</th><th class="num">合计</th>'
       + '<th class="num">消耗</th><th class="num">耗时</th><th>状态</th><th></th>'
@@ -1084,10 +1092,11 @@ function renderTrend(series, gran, windowH){
   let pts='';
   series.forEach((d,i)=>{
     const x=L+step*i+(step-bw)/2;
-    const hOK=Math.round(plotH*(d.req-d.fail)/maxReq), hErr=Math.round(plotH*d.fail/maxReq);
-    const yOK=T+plotH-hOK, yErr=yOK-hErr;
-    if(hOK>0) s += '<rect x="'+x+'" y="'+yOK+'" width="'+bw+'" height="'+hOK+'" fill="#34d399" rx="2"><title>'+bucketTitle(d,gran)+'成功 '+(d.req-d.fail)+' 失败 '+d.fail+' · 输入 '+fmt(d.pt)+' / 输出 '+fmt(d.ct)+' · 消耗 '+fmt2(d.cost)+' · 均 '+(d.ms||0)+'ms'+(d.mx?' · 最慢 '+fmt(d.mx)+'ms':'')+(d.err?' · 首错误: '+d.err:'')+'</title></rect>';
-    if(hErr>0) s += '<rect x="'+x+'" y="'+yErr+'" width="'+bw+'" height="'+hErr+'" fill="#ef6461" rx="2"><title>'+bucketTitle(d,gran)+'成功 '+(d.req-d.fail)+' 失败 '+d.fail+(d.mx?' · 最慢 '+fmt(d.mx)+'ms':'')+(d.err?' · 首错误: '+d.err:'')+'</title></rect>';
+    const hOK=Math.round(plotH*(d.req-d.fail-(d.cx||0))/maxReq), hCx=Math.round(plotH*(d.cx||0)/maxReq), hErr=Math.round(plotH*d.fail/maxReq);
+    const yOK=T+plotH-hOK, yCx=yOK-hCx, yErr=yCx-hErr;
+    if(hOK>0) s += '<rect x="'+x+'" y="'+yOK+'" width="'+bw+'" height="'+hOK+'" fill="#34d399" rx="2"><title>'+bucketTitle(d,gran)+'成功 '+(d.req-d.fail-(d.cx||0))+' 失败 '+d.fail+(d.cx?' 取消 '+d.cx:'')+' · 输入 '+fmt(d.pt)+' / 输出 '+fmt(d.ct)+' · 消耗 '+fmt2(d.cost)+' · 均 '+(d.ms||0)+'ms'+(d.mx?' · 最慢 '+fmt(d.mx)+'ms':'')+(d.err?' · 首错误: '+d.err:'')+'</title></rect>';
+    if(hCx>0) s += '<rect x="'+x+'" y="'+yCx+'" width="'+bw+'" height="'+hCx+'" fill="#f59e0b" rx="2"><title>'+bucketTitle(d,gran)+'取消 '+d.cx+'（客户端断开，不计失败）</title></rect>';
+    if(hErr>0) s += '<rect x="'+x+'" y="'+yErr+'" width="'+bw+'" height="'+hErr+'" fill="#ef6461" rx="2"><title>'+bucketTitle(d,gran)+'成功 '+(d.req-d.fail-(d.cx||0))+' 失败 '+d.fail+(d.cx?' 取消 '+d.cx:'')+(d.mx?' · 最慢 '+fmt(d.mx)+'ms':'')+(d.err?' · 首错误: '+d.err:'')+'</title></rect>';
     if(d.mx>60000){ // 慢首字节高发时段：柱顶标黄（分钟级才显示，避免噪音）
       s += '<text x="'+(x+bw/2)+'" y="'+(Math.min(yErr,yOK)-5)+'" fill="var(--warn)" font-size="9" text-anchor="middle">'+Math.round(d.mx/60000)+'m</text>';
     }

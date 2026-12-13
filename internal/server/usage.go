@@ -342,6 +342,7 @@ type usageAgg struct {
 	Label      string  `json:"label,omitempty"`
 	Requests   int     `json:"requests"`
 	Fails      int     `json:"fails"`
+	Canceled   int     `json:"canceled"` // 客户端/下游取消：不计入失败与成功率
 	Prompt     int64   `json:"prompt_tokens"`
 	Completion int64   `json:"completion_tokens"`
 	Total      int64   `json:"total_tokens"`
@@ -477,6 +478,14 @@ func (h *Handler) adminUsage(w http.ResponseWriter, r *http.Request) {
 }
 
 // aggBump 聚合累加（totals/按账号/按模型共用）：tokens/消耗/失败/均耗时基数/最慢单笔。
+// isFailure 判定「真实失败」。
+//
+// canceled 是**客户端/下游主动断开**（用户点停止、关页面、new-api 超时取消），
+// 请求本身并没有失败——只是没人收结果了。把它算进失败率/错误透视会让面板
+// 被非错误淹没（生产实测 85 取消 vs 34 错误，取消是错误 2.5 倍），
+// 真正要看的错误反而被埋掉。所以取消单独计数，不算失败。
+func isFailure(status string) bool { return status == "error" }
+
 func aggBump(a *usageAgg, e UsageEntry) {
 	a.Requests++
 	a.Prompt += e.PromptTokens
@@ -489,8 +498,10 @@ func aggBump(a *usageAgg, e UsageEntry) {
 	if e.DurationMs > a.MaxLatency {
 		a.MaxLatency = e.DurationMs
 	}
-	if e.Status != "ok" {
+	if isFailure(e.Status) {
 		a.Fails++
+	} else if e.Status == "canceled" {
+		a.Canceled++
 	}
 }
 
@@ -540,7 +551,8 @@ func classifyUsageErr(text string) string {
 func errStats(entries []UsageEntry) []usageErrStat {
 	acc := map[string]*usageErrStat{}
 	for _, e := range entries {
-		if e.Status == "ok" || e.Error == "" {
+		// 只统计真实失败；取消（客户端断开）不进错误透视。
+		if !isFailure(e.Status) || e.Error == "" {
 			continue
 		}
 		k := classifyUsageErr(e.Error)
@@ -579,6 +591,7 @@ type usageSeriesPoint struct {
 	Bucket    string  `json:"b"` // "2006-01-02T15"（小时桶）或 "2006-01-02"（日桶）
 	Requests  int64   `json:"req"`
 	Fails     int64   `json:"fail"`
+	Canceled  int64   `json:"cx,omitempty"` // 取消数（不参与失败率）
 	Prompt    int64   `json:"pt"`
 	Completed int64   `json:"ct"`
 	CacheRead int64   `json:"cr"`
@@ -616,11 +629,13 @@ func buildUsageSeries(entries []UsageEntry, gran string) []usageSeriesPoint {
 			agg[b] = p
 		}
 		p.Requests++
-		if e.Status != "ok" {
+		if isFailure(e.Status) {
 			p.Fails++
 			if p.ErrText == "" && e.Error != "" {
 				p.ErrText = e.Error
 			}
+		} else if e.Status == "canceled" {
+			p.Canceled++
 		}
 		p.Prompt += e.PromptTokens
 		p.Completed += e.CompletionTokens

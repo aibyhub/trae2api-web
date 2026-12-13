@@ -1485,6 +1485,7 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 				}
 			}
 		}
+		recTerminalReason = "ok" // 与流式成功路径保持一致（此前非流式漏设 → usage 里 reason=null）
 		record("ok", "")
 		h.noteModelOK(configName)
 		writeJSON(w, http.StatusOK, resp)
