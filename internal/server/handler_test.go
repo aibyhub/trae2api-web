@@ -2,6 +2,7 @@ package server
 
 import (
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -216,7 +217,12 @@ func TestChatUnknownModel400(t *testing.T) {
 }
 
 func TestModelsEndpoint(t *testing.T) {
-	h := NewHandler(Config{Pool: testPoolWith(&auth.Auth{UID: "u1", AccessToken: "at", ExpiresAt: 9999999999}), Upstream: upstream.New()})
+	clearMenuCache(t)
+	defer clearMenuCache(t)
+	up, _ := newCountingUpstream(t, func(r *http.Request) (*http.Response, error) {
+		return nil, errors.New("upstream offline")
+	})
+	h := NewHandler(Config{Pool: testPoolWith(&auth.Auth{UID: "u1", AccessToken: "at", ExpiresAt: 9999999999}), Upstream: up})
 	req := httptest.NewRequest("GET", "/v1/models", nil)
 	rec := httptest.NewRecorder()
 	h.ServeHTTP(rec, req)
@@ -255,6 +261,8 @@ func TestModelsEndpoint(t *testing.T) {
 }
 
 func TestAPIKeyAuth(t *testing.T) {
+	primeMenuCache(t, "glm-5.2")
+	defer clearMenuCache(t)
 	h := NewHandler(Config{
 		Pool:     testPoolWith(&auth.Auth{UID: "u1", AccessToken: "at", ExpiresAt: 9999999999}),
 		Upstream: upstream.New(),
@@ -317,6 +325,8 @@ func TestRequestBodyAboveOldLimitAccepted(t *testing.T) {
 }
 
 func TestAPIKeyAuthCaseInsensitivePrefix(t *testing.T) {
+	primeMenuCache(t, "glm-5.2")
+	defer clearMenuCache(t)
 	h := NewHandler(Config{
 		Pool:     testPoolWith(&auth.Auth{UID: "u1", AccessToken: "at", ExpiresAt: 9999999999}),
 		Upstream: upstream.New(),

@@ -9,13 +9,11 @@ import (
 	"fmt"
 	"io"
 	"log"
-	"math/rand"
 	"net"
 	"net/http"
 	"path/filepath"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"time"
 
 	"trae2api-web/internal/pool"
@@ -486,8 +484,7 @@ func NewHandler(cfg Config) *Handler {
 	h.mux.HandleFunc("GET /admin/api/usage/detail", h.withAdminAuth(h.adminUsageDetail))
 	h.mux.HandleFunc("GET /admin/api/charts", h.adminCharts)
 	h.mux.HandleFunc("GET /admin/api/rates", h.adminRatesGet)
-	// 模型菜单手动刷新（2026-10-22 口径：菜单自动刷新 = 每天一次随机时刻；
-	// 面板按钮是唯一即时刷新路径）。
+	// 模型菜单手动刷新（自动刷新：启动立即拉取 + 每轮询周期 + /v1/models 过期触发）。
 	h.mux.HandleFunc("POST /admin/api/models/refresh", h.withAdminAuth(h.adminModelsRefresh))
 	h.mux.HandleFunc("GET /admin/api/proxies", h.withAdminAuth(h.adminProxiesGet))
 	h.mux.HandleFunc("POST /admin/api/proxies", h.withAdminAuth(h.adminProxiesAdd))
@@ -602,7 +599,7 @@ func normalizeModelName(s string) string {
 // knownModel 判断 model 是否在动态/静态模型表中。
 //
 // 禁止任何网络 IO：菜单拉取已移入后台定时任务（RunModelsRefresher）与
-// /v1/models 的异步过期触发。聊天热路径只读内存，1.5.9（2026-10-22 事故复盘）：
+// /v1/models 的过期触发。聊天热路径只读内存，1.5.9（2026-10-22 事故复盘）：
 // 此前每 1h TTL 过期后的首个聊天请求会同步拉一次菜单，出口抖动时全体卡
 // ~10 秒、失败还临时回退静态表（缺 glm 家族别名）→ 秒回 400 unknown model。
 func (h *Handler) knownModel(model string) bool {
@@ -679,24 +676,62 @@ var staticModels = []map[string]any{
 	{"id": "minimax-m3.1-flash", "object": "model", "created": 1753600000, "owned_by": "trae-solo", "context_length": 131072},
 }
 
-// dynamicModelsCache 动态模型菜单缓存（2026-10-22 口径改版）：
-//
-// 聊天热路径、/v1/models、/admin/api/rates 一律**只读本缓存**（零网络 IO）。菜单
-// 的刷新来源只有两个：
-//   - 每天一次随机时刻的后台拉取（RunModelsRefresher，24h 一次 + 启动随机偏移）；
-//   - 面板「立即刷新」按钮（POST /admin/api/models/refresh）。
-//
-// 拉取失败**不清缓存**（继续用旧菜单兜服务，stale-can-serve）；仅冷启动（缓存为
-// 空）时回落 staticModels 静态兜底表。1.5.8 的旧口径（每 1h TTL 过期后由聊天/
-// 菜单热路径同步拉取、失败回退静态表）在出口抖动时会让全体请求卡 ~10s，且静态
-// 表不含 glm 家族别名 → 秒回 400 unknown model，2026-10-22 生产确实如此。
+const (
+	modelMenuFreshFor        = 30 * time.Second
+	modelMenuPollInterval    = time.Minute
+	modelMenuRefreshTimeout  = 60 * time.Second
+	modelMenuOnDemandTimeout = 10 * time.Second
+)
+
 var dynamicModelsCache struct {
 	sync.RWMutex
 	ids     []upstream.ModelInfo
 	fetched time.Time
 }
 
-var modelsRefreshInFlight atomic.Bool // 同一时刻至多一次菜单拉取在飞（防双击/定时叠加）
+type modelRefreshFlight struct {
+	done chan struct{}
+	n    int
+	err  error
+}
+
+type modelRefreshGate struct {
+	mu       sync.Mutex
+	inFlight *modelRefreshFlight
+}
+
+var modelsRefreshGate modelRefreshGate
+
+func (g *modelRefreshGate) start() (*modelRefreshFlight, bool) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if g.inFlight != nil {
+		return g.inFlight, false
+	}
+	f := &modelRefreshFlight{done: make(chan struct{})}
+	g.inFlight = f
+	return f, true
+}
+
+func (g *modelRefreshGate) finish(f *modelRefreshFlight, n int, err error) {
+	f.n = n
+	f.err = err
+	g.mu.Lock()
+	if g.inFlight == f {
+		g.inFlight = nil
+	}
+	g.mu.Unlock()
+	close(f.done)
+}
+
+func (f *modelRefreshFlight) wait(ctx context.Context) (int, error) {
+	select {
+	case <-f.done:
+		return f.n, f.err
+	case <-ctx.Done():
+		return 0, ctx.Err()
+	}
+}
 
 // cachedModelInfos 读缓存里的动态菜单（只读，无 IO）。
 func cachedModelInfos() []upstream.ModelInfo {
@@ -704,6 +739,14 @@ func cachedModelInfos() []upstream.ModelInfo {
 	out := dynamicModelsCache.ids
 	dynamicModelsCache.RUnlock()
 	return out
+}
+
+func modelMenuFresh(now time.Time) bool {
+	dynamicModelsCache.RLock()
+	defer dynamicModelsCache.RUnlock()
+	return len(dynamicModelsCache.ids) > 0 &&
+		!dynamicModelsCache.fetched.IsZero() &&
+		now.Sub(dynamicModelsCache.fetched) < modelMenuFreshFor
 }
 
 // acceptListNoFetch 当前可接受模型（OpenAI 格式）：缓存菜单优先；冷启动缓存为空
@@ -730,22 +773,30 @@ func (h *Handler) acceptListNoFetch() []map[string]any {
 }
 
 func (h *Handler) models(w http.ResponseWriter, r *http.Request) {
+	h.ensureModelsFresh(r.Context())
 	writeJSON(w, http.StatusOK, map[string]any{
 		"object": "list",
 		"data":   h.acceptListNoFetch(),
 	})
 }
 
-// refreshModelMenu 同步拉一次菜单（get_detail_param）：成功 → 缓存更新（打 id
-// 增删日志，运维可见上游 roster 变化）；失败 → 返回错误，缓存原样保留。
-// 调用方只有两类：每天一次的后台定时（RunModelsRefresher 的 asyncRefreshMenu）
-// 与面板手动刷新（adminModelsRefresh）。聊天路径永不到这里。
-func (h *Handler) refreshModelMenu() (int, error) {
+func (h *Handler) ensureModelsFresh(ctx context.Context) {
+	if modelMenuFresh(time.Now()) || ctx.Err() != nil {
+		return
+	}
+	rctx, cancel := context.WithTimeout(ctx, modelMenuOnDemandTimeout)
+	defer cancel()
+	if _, err := h.refreshModelMenuContext(rctx); err != nil {
+		log.Printf("models menu on-demand refresh failed (keep serving stale/static menu): %v", err)
+	}
+}
+
+func (h *Handler) doRefreshModelMenu(ctx context.Context) (int, error) {
 	acct := h.cfg.Pool.Pick()
 	if acct == nil {
 		return 0, fmt.Errorf("no healthy account to fetch the model menu")
 	}
-	infos, err := h.cfg.Upstream.FetchModels(acct)
+	infos, err := h.cfg.Upstream.FetchModelsContext(ctx, acct)
 	if err != nil {
 		return 0, fmt.Errorf("fetch models: %w", err)
 	}
@@ -765,34 +816,55 @@ func (h *Handler) refreshModelMenu() (int, error) {
 	return len(infos), nil
 }
 
-// asyncRefreshMenu 异步拉一次（并发上限 1，失败不炸不刷屏，仅一行日志）。
-func (h *Handler) asyncRefreshMenu() {
-	if !modelsRefreshInFlight.CompareAndSwap(false, true) {
-		return
-	}
-	go func() {
-		defer modelsRefreshInFlight.Store(false)
-		if _, err := h.refreshModelMenu(); err != nil {
-			log.Printf("models menu refresh failed (keep serving stale menu): %v", err)
-		}
-	}()
+// refreshModelMenu 同步拉一次菜单；已有一轮在飞时等待其结果。
+func (h *Handler) refreshModelMenu() (int, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), modelMenuRefreshTimeout)
+	defer cancel()
+	return h.refreshModelMenuContext(ctx)
 }
 
-// RunModelsRefresher 菜单后台唯一自动刷新源：首次 = 启动后随机偏移 (0..24h)，
-// 之后每 24h 一次——「每天最多一次、时刻随机」的口径（2026-10-22 定稿）。
-// 面板「立即刷新」按钮是另一条人工路径；聊天热路径零 IO 由此架构保证。
+func (h *Handler) refreshModelMenuContext(ctx context.Context) (int, error) {
+	f, owner := modelsRefreshGate.start()
+	if !owner {
+		return f.wait(ctx)
+	}
+	n, err := h.doRefreshModelMenu(ctx)
+	modelsRefreshGate.finish(f, n, err)
+	return n, err
+}
+
+func (h *Handler) tryRefreshModelMenu(ctx context.Context) (bool, int, error) {
+	f, owner := modelsRefreshGate.start()
+	if !owner {
+		return false, 0, nil
+	}
+	n, err := h.doRefreshModelMenu(ctx)
+	modelsRefreshGate.finish(f, n, err)
+	return true, n, err
+}
+
+// RunModelsRefresher 启动立即拉取一次，之后每分钟刷新；聊天热路径保持零菜单 IO。
 func (h *Handler) RunModelsRefresher(ctx context.Context) {
-	jitter := time.Duration(rand.Int63n(int64(24 * time.Hour)))
-	log.Printf("models menu refresher: first pull in %v, then every 24h", jitter.Round(time.Minute))
-	timer := time.NewTimer(jitter)
-	defer timer.Stop()
+	if ctx.Err() != nil {
+		return
+	}
+	log.Printf("models menu refresher: initial refresh, then every %v", modelMenuPollInterval)
+	run := func() {
+		rctx, cancel := context.WithTimeout(ctx, modelMenuRefreshTimeout)
+		defer cancel()
+		if _, err := h.refreshModelMenuContext(rctx); err != nil && ctx.Err() == nil {
+			log.Printf("models menu refresh failed (keep serving stale menu): %v", err)
+		}
+	}
+	run()
+	ticker := time.NewTicker(modelMenuPollInterval)
+	defer ticker.Stop()
 	for {
 		select {
 		case <-ctx.Done():
 			return
-		case <-timer.C:
-			h.asyncRefreshMenu()
-			timer.Reset(24 * time.Hour)
+		case <-ticker.C:
+			run()
 		}
 	}
 }
@@ -817,13 +889,27 @@ func (h *Handler) modelRate(model string) float64 {
 // chat
 // ---------------------------------------------------------------------------
 
-// setModelInBody 将 body 中 model 字段替换为 configName，并返回改写后的 body。
-func setModelInBody(body []byte, configName string) []byte {
+// modelFunction 返回模型所属的上游聊天 function；未知模型回落默认 solo_work_lite。
+func modelFunction(model string) string {
+	for _, mi := range cachedModelInfos() {
+		if mi.ID == model && strings.TrimSpace(mi.Function) != "" {
+			return mi.Function
+		}
+	}
+	return upstream.Function
+}
+
+// setModelInBody 将 body 中 model/function 字段替换为路由目标，并返回改写后的 body。
+func setModelInBody(body []byte, configName, function string) []byte {
 	var obj map[string]any
 	if err := json.Unmarshal(body, &obj); err != nil {
 		return body
 	}
 	obj["model"] = configName
+	if strings.TrimSpace(function) == "" {
+		function = upstream.Function
+	}
+	obj["function"] = function
 	out, err := json.Marshal(obj)
 	if err != nil {
 		return body
@@ -905,7 +991,7 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 	if !modelSupportsThinking(configName) {
 		body = stripReasoningParams(body)
 	}
-	body = setModelInBody(body, configName)
+	body = setModelInBody(body, configName, modelFunction(configName))
 	// 系统提示词策略：统一注入固定的 Trae 风格提示词（单一 system，不叠加），
 	// 让上游看到的请求前缀稳定 → 提示词缓存可跨请求命中 + 指纹一致。
 	body = applyPromptPolicy(body, h.cfg.Prompt, h.cfg.DataDir)
@@ -1595,12 +1681,13 @@ func (h *Handler) hangBlocked(model string) bool {
 // adminModelsRefresh POST /admin/api/models/refresh：面板「立即刷新」按钮。
 // 同步拉一次菜单；并发已在飞 → 202 busy（前台秒回，不打断正在进行的拉取）。
 func (h *Handler) adminModelsRefresh(w http.ResponseWriter, r *http.Request) {
-	if !modelsRefreshInFlight.CompareAndSwap(false, true) {
+	ctx, cancel := context.WithTimeout(r.Context(), modelMenuRefreshTimeout)
+	defer cancel()
+	started, n, err := h.tryRefreshModelMenu(ctx)
+	if !started {
 		writeJSON(w, http.StatusAccepted, map[string]any{"status": "busy", "message": "menu refresh already in progress"})
 		return
 	}
-	defer modelsRefreshInFlight.Store(false)
-	n, err := h.refreshModelMenu()
 	if err != nil {
 		log.Printf("admin models refresh failed (keep serving stale menu): %v", err)
 		writeJSON(w, http.StatusBadGateway, map[string]any{

@@ -30,6 +30,20 @@ func TestPrepareBodyForcesStreamAndFunction(t *testing.T) {
 	}
 }
 
+func TestPrepareBodyPreservesExplicitFunction(t *testing.T) {
+	out := PrepareBody([]byte(`{"model":"Kuka-T","function":"solo_agent","messages":[{"role":"user","content":"hi"}]}`))
+	var m map[string]any
+	json.Unmarshal(out, &m)
+	if m["function"] != "solo_agent" {
+		t.Fatalf("explicit function lost: %v", m["function"])
+	}
+	out = PrepareBody([]byte(`{"model":"glm-5.2","function":"  ","messages":[]}`))
+	json.Unmarshal(out, &m)
+	if m["function"] != "solo_work_lite" {
+		t.Fatalf("blank function should fall back: %v", m["function"])
+	}
+}
+
 // 角色归一化：developer（OpenAI 新式 system 别名，Codex/o 系客户端）→ system，
 // 避免透传后上游白名单整单 400（code=4027 "developer is not one of ..."）。
 func TestPrepareBodyNormalizesDeveloperRole(t *testing.T) {

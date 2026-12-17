@@ -23,16 +23,21 @@ var netStall = &url.Error{Op: "Post", URL: "https://fake.example/api/agent/v1/ll
 
 // ---- 缓存注入 / 清空 ----
 
+func primeMenuCacheInfos(t *testing.T, infos ...upstream.ModelInfo) {
+	t.Helper()
+	dynamicModelsCache.Lock()
+	dynamicModelsCache.ids = infos
+	dynamicModelsCache.fetched = time.Now()
+	dynamicModelsCache.Unlock()
+}
+
 func primeMenuCache(t *testing.T, ids ...string) {
 	t.Helper()
 	infos := make([]upstream.ModelInfo, 0, len(ids))
 	for _, id := range ids {
 		infos = append(infos, upstream.ModelInfo{ID: id, Rate: 1})
 	}
-	dynamicModelsCache.Lock()
-	dynamicModelsCache.ids = infos
-	dynamicModelsCache.fetched = time.Now()
-	dynamicModelsCache.Unlock()
+	primeMenuCacheInfos(t, infos...)
 }
 
 func clearMenuCache(t *testing.T) {
@@ -130,6 +135,92 @@ func TestMenuRefreshFailureKeepsStaleMenu(t *testing.T) {
 	}
 }
 
+// TestModelsEndpointRefreshesStaleCache /v1/models 缓存过期时同步刷新并返回新菜单。
+func TestModelsEndpointRefreshesStaleCache(t *testing.T) {
+	clearMenuCache(t)
+	defer clearMenuCache(t)
+	primeMenuCache(t, "old-model")
+	dynamicModelsCache.Lock()
+	dynamicModelsCache.fetched = time.Now().Add(-2 * modelMenuFreshFor)
+	dynamicModelsCache.Unlock()
+	up, calls := newCountingUpstream(t, func(r *http.Request) (*http.Response, error) {
+		return jsonResp(detailOK), nil
+	})
+	h := NewHandler(Config{
+		Pool:     testPoolWith(&auth.Auth{UID: "u1", AccessToken: "at", ExpiresAt: 9999999999}),
+		Upstream: up,
+	})
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest("GET", "/v1/models", nil))
+	if rec.Code != 200 || !strings.Contains(rec.Body.String(), "glm-5.2") {
+		t.Fatalf("stale refresh code=%d body=%s", rec.Code, rec.Body)
+	}
+	if got := len(cachedModelInfos()); got != 2 {
+		t.Fatalf("cache after stale refresh=%d want 2", got)
+	}
+	if c := calls.Load(); c != 1 {
+		t.Fatalf("stale refresh calls=%d want 1", c)
+	}
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest("GET", "/v1/models", nil))
+	if c := calls.Load(); c != 1 {
+		t.Fatalf("fresh cache should not refetch, calls=%d", c)
+	}
+}
+
+// TestChatRoutesByModelFunction 聊天请求按模型所属 function 路由，并覆盖客户端伪造值。
+func TestChatRoutesByModelFunction(t *testing.T) {
+	clearMenuCache(t)
+	defer clearMenuCache(t)
+	primeMenuCacheInfos(t,
+		upstream.ModelInfo{ID: "Kuka-T", Function: "solo_agent", SupportThinking: true, Rate: 1},
+		upstream.ModelInfo{ID: "legacy-model", SupportThinking: true, Rate: 1},
+	)
+	var bodies []map[string]any
+	up, calls := newCountingUpstream(t, func(r *http.Request) (*http.Response, error) {
+		if r.URL.Path == upstream.EpModels || r.URL.Path == upstream.EpModelsBatch {
+			t.Errorf("chat path must not fetch model menu: %s", r.URL.Path)
+		}
+		raw, _ := io.ReadAll(r.Body)
+		var body map[string]any
+		_ = json.Unmarshal(raw, &body)
+		bodies = append(bodies, body)
+		return &http.Response{
+			StatusCode: 200,
+			Header:     http.Header{"Content-Type": []string{"text/event-stream"}},
+			Body:       io.NopCloser(strings.NewReader(soloSSE)),
+		}, nil
+	})
+	h := NewHandler(Config{
+		Pool:     testPoolWith(&auth.Auth{UID: "u1", AccessToken: "at", ExpiresAt: 9999999999}),
+		Upstream: up,
+	})
+	for _, tc := range []struct {
+		model    string
+		function string
+	}{
+		{"Kuka-T", "solo_agent"},
+		{"legacy-model", upstream.Function},
+	} {
+		body := `{"model":"` + tc.model + `","function":"attacker-value","messages":[{"role":"user","content":"hi"}]}`
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, httptest.NewRequest("POST", "/v1/chat/completions", strings.NewReader(body)))
+		if rec.Code != 200 {
+			t.Fatalf("chat %s code=%d body=%s", tc.model, rec.Code, rec.Body)
+		}
+		got := bodies[len(bodies)-1]
+		if got["function"] != tc.function {
+			t.Fatalf("chat %s function=%v want %s", tc.model, got["function"], tc.function)
+		}
+		if got["model"] != tc.model || got["config_name"] != tc.model {
+			t.Fatalf("chat %s model fields wrong: %v / %v", tc.model, got["model"], got["config_name"])
+		}
+	}
+	if c := calls.Load(); c != 2 {
+		t.Fatalf("chat upstream calls=%d want 2 (no menu fetch)", c)
+	}
+}
+
 // TestChatZeroFetchOnHotPath 聊天热路径零菜单 IO（1.5.8 事故根源回归锁）：
 // 缓存为空 → 聊天一律走静态兜底表；整个 chat 请求只允许 1 笔上游调用（chat 本体），
 // 绝不出现 get_detail_param。
@@ -162,9 +253,8 @@ func TestChatZeroFetchOnHotPath(t *testing.T) {
 	}
 }
 
-// TestMenuDailyRefresherScheduled 启动偏移只在定时器到点后拉取：ctx 取消 → 立即退出，
-// 全程零上游调用。
-func TestMenuDailyRefresherScheduled(t *testing.T) {
+// TestModelsRefresherCanceledNoFetch ctx 取消 → 立即退出，全程零上游调用。
+func TestModelsRefresherCanceledNoFetch(t *testing.T) {
 	clearMenuCache(t)
 	defer clearMenuCache(t)
 	up, calls := newCountingUpstream(t, func(r *http.Request) (*http.Response, error) {
@@ -188,6 +278,41 @@ func TestMenuDailyRefresherScheduled(t *testing.T) {
 	}
 	if c := calls.Load(); c != 0 {
 		t.Fatalf("canceled refresher must not fetch, got %d calls", c)
+	}
+}
+
+// TestModelsRefresherInitialFetch 启动后立即拉取菜单，不等随机偏移。
+func TestModelsRefresherInitialFetch(t *testing.T) {
+	clearMenuCache(t)
+	defer clearMenuCache(t)
+	up, calls := newCountingUpstream(t, func(r *http.Request) (*http.Response, error) {
+		return jsonResp(detailOK), nil
+	})
+	h := NewHandler(Config{
+		Pool:     testPoolWith(&auth.Auth{UID: "u1", AccessToken: "at", ExpiresAt: 9999999999}),
+		Upstream: up,
+	})
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() {
+		h.RunModelsRefresher(ctx)
+		close(done)
+	}()
+	deadline := time.Now().Add(2 * time.Second)
+	for len(cachedModelInfos()) != 2 && time.Now().Before(deadline) {
+		time.Sleep(10 * time.Millisecond)
+	}
+	cancel()
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("RunModelsRefresher did not stop after cancel")
+	}
+	if got := len(cachedModelInfos()); got != 2 {
+		t.Fatalf("startup refresh fetched %d models, want 2", got)
+	}
+	if c := calls.Load(); c != 1 {
+		t.Fatalf("startup refresh calls=%d want 1", c)
 	}
 }
 
@@ -217,14 +342,15 @@ func TestAdminModelsRefreshEndpoint(t *testing.T) {
 		t.Fatalf("refresh code=%d body=%s want 200 ok", r1.Code, r1.Body)
 	}
 	// 手动刷新占坑（模拟 in-flight）后另一点击 → 202 busy。
-	if !modelsRefreshInFlight.CompareAndSwap(false, true) {
-		t.Fatal("precondition: banner guard should be free")
+	flight, owner := modelsRefreshGate.start()
+	if !owner {
+		t.Fatal("precondition: refresh gate should be free")
 	}
 	r2 := call()
 	if r2.Code != 202 {
 		t.Fatalf("busy refresh code=%d want 202", r2.Code)
 	}
-	modelsRefreshInFlight.Store(false)
+	modelsRefreshGate.finish(flight, 0, nil)
 	// 失败（垃圾清单）→ 502 且错误信封说明原菜单继续生效。
 	buf = detailBad
 	r3 := call()

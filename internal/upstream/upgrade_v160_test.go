@@ -25,12 +25,19 @@ import (
 
 func TestFetchModelsBatchFallback(t *testing.T) {
 	calls := 0
+	legacyFns := map[string]bool{}
 	c := testClient(func(r *http.Request) (*http.Response, error) {
 		calls++
 		switch r.URL.Path {
 		case EpModelsBatch:
 			return jsonResp(500, `{"error":"batch down"}`), nil
 		case EpModels:
+			var body map[string]any
+			raw, _ := io.ReadAll(r.Body)
+			_ = json.Unmarshal(raw, &body)
+			if fn, ok := body["function"].(string); ok {
+				legacyFns[fn] = true
+			}
 			return jsonResp(200, `{"config_info_list":[{"config_name":"glm-5.2","display_config":{"display_name":"GLM 5.2"}}]}`), nil
 		}
 		return nil, fmt.Errorf("unexpected path %s", r.URL.Path)
@@ -40,10 +47,14 @@ func TestFetchModelsBatchFallback(t *testing.T) {
 	if err != nil {
 		t.Fatalf("fallback fetch failed: %v", err)
 	}
-	if calls != 2 {
-		t.Fatalf("expected 2 calls (batch+legacy), got %d", calls)
+	wantCalls := 1 + len(modelMenuFunctions)
+	if calls != wantCalls {
+		t.Fatalf("expected %d calls (batch+legacy all functions), got %d", wantCalls, calls)
 	}
-	if len(infos) != 1 || infos[0].ID != "glm-5.2" {
+	if len(legacyFns) != len(modelMenuFunctions) {
+		t.Fatalf("legacy fallback queried %d function(s), want %d", len(legacyFns), len(modelMenuFunctions))
+	}
+	if len(infos) != 1 || infos[0].ID != "glm-5.2" || infos[0].Function != Function {
 		t.Fatalf("unexpected infos: %+v", infos)
 	}
 }
@@ -61,27 +72,66 @@ func TestFetchModelsBatchSuccess(t *testing.T) {
 			t.Errorf("batch body not real-machine camelCase form: %s", raw)
 		}
 		fns, _ := gotBody["functions"].([]any)
-		if len(fns) != 1 || fns[0] != Function {
-			t.Errorf("functions wrong: %v", fns)
+		if len(fns) != len(modelMenuFunctions) {
+			t.Errorf("functions len=%d want %d: %v", len(fns), len(modelMenuFunctions), fns)
+		} else {
+			for i, want := range modelMenuFunctions {
+				if fns[i] != want {
+					t.Errorf("functions[%d]=%v want %s", i, fns[i], want)
+				}
+			}
 		}
-		return jsonResp(200, `{"function_configs":[{"function":"solo_work_lite","config_info_list":[
-			{"config_name":"glm-5.3","display_config":{"display_name":"GLM 5.3"},"context_window_tokens":{"dev":200000},"display_contact_config":"{\"consumption_rate\":{\"enable\":true,\"data\":{\"rate\":0.9}}}"},
-			{"config_name":"kimi-k3","display_config":{"display_name":"Kimi K3"},"context_window_size":131072}
-		]}]}`), nil
+		return jsonResp(200, `{"function_configs":[
+			{"function":"solo_work_lite","config_info_list":[
+				{"config_name":"glm-5.3","display_config":{"display_name":"GLM 5.3"},"context_window_tokens":{"dev":200000},"display_contact_config":"{\"consumption_rate\":{\"enable\":true,\"data\":{\"rate\":0.9}}}"},
+				{"config_name":"shared-model","display_config":{"display_name":"Shared Work"},"context_window_tokens":{"dev":200000},"display_contact_config":"{\"consumption_rate\":{\"enable\":true,\"data\":{\"rate\":0.9}}}"},
+				{"config_name":"kimi-k3","display_config":{"display_name":"Kimi K3"},"context_window_size":131072}
+			]},
+			{"function":"solo_agent","config_info_list":[
+				{"config_name":"shared-model","display_config":{"display_name":"Shared Agent"},"context_window_size":300000,"display_contact_config":"{\"consumption_rate\":{\"enable\":true,\"data\":{\"rate\":0.2}}}"},
+				{"config_name":"Kuka-T","display_config":{"display_name":"Kuka-T"}},
+				{"config_name":"raw-model","display_config":{"display_name":"Raw"},"raw_chat_function":"solo_coder"}
+			]},
+			{"function":"solo_coder","config_info_list":[
+				{"config_name":"Doubao-Seed-2.0-Code","display_config":{"display_name":"Code"}}
+			]},
+			{"function":"builder","config_info_list":[
+				{"config_name":"qwen-3.7-plus","display_config":{"display_name":"Qwen"},"features":{"access":["restricted"]},"upgrade_required":true}
+			]}
+		]}`), nil
 	})
 	a := &auth.Auth{AccessToken: "at"}
 	infos, err := c.FetchModels(a)
 	if err != nil {
 		t.Fatalf("batch fetch failed: %v", err)
 	}
-	if len(infos) != 2 {
-		t.Fatalf("unexpected infos: %+v", infos)
+	if len(infos) != 7 {
+		t.Fatalf("merged infos len=%d want 7: %+v", len(infos), infos)
 	}
-	if infos[0].ID != "glm-5.3" || infos[0].ContextWindow != 200000 || infos[0].Rate != 0.9 {
-		t.Fatalf("glm-5.3 parse wrong: %+v", infos[0])
+	byID := make(map[string]ModelInfo, len(infos))
+	for _, mi := range infos {
+		byID[mi.ID] = mi
 	}
-	if infos[1].ID != "kimi-k3" || infos[1].ContextWindow != 131072 {
-		t.Fatalf("kimi-k3 parse wrong: %+v", infos[1])
+	if mi := byID["glm-5.3"]; mi.ContextWindow != 200000 || mi.Rate != 0.9 || mi.Function != "solo_work_lite" {
+		t.Fatalf("glm-5.3 parse wrong: %+v", mi)
+	}
+	if mi := byID["kimi-k3"]; mi.ContextWindow != 131072 || mi.Function != "solo_work_lite" {
+		t.Fatalf("kimi-k3 parse wrong: %+v", mi)
+	}
+	if mi := byID["shared-model"]; mi.Function != "solo_work_lite" || mi.Rate != 0.9 || mi.ContextWindow != 200000 {
+		t.Fatalf("duplicate model should prefer solo_work_lite: %+v", mi)
+	}
+	if mi := byID["Kuka-T"]; mi.Function != "solo_agent" {
+		t.Fatalf("Kuka-T function wrong: %+v", mi)
+	}
+	if mi := byID["raw-model"]; mi.Function != "solo_coder" {
+		t.Fatalf("raw_chat_function override wrong: %+v", mi)
+	}
+	if mi := byID["Doubao-Seed-2.0-Code"]; mi.Function != "solo_coder" {
+		t.Fatalf("coder function wrong: %+v", mi)
+	}
+	if mi := byID["qwen-3.7-plus"]; mi.Function != "builder" {
+		t.Fatalf("restricted model must be kept with builder function: %+v", mi)
 	}
 }
 

@@ -752,6 +752,7 @@ func BizCode(body string) int64 { return extractBizCode(body) }
 type ModelInfo struct {
 	ID            string
 	Name          string
+	Function      string  // 模型所属聊天 function（batch_get_detail_param 的 function 分组）
 	ContextWindow int64   // = maxInputTokens
 	MaxTokens     int64   // = maxOutputTokens
 	Rate          float64 // 官方消耗倍率（display_contact_config.consumption_rate.data.rate），0 = 上游未下发
@@ -761,6 +762,45 @@ type ModelInfo struct {
 	SupportThinking bool
 	Custom          bool // is_custom_model：客户端自定义模型占位
 	Invisible       bool // is_invisible_to_user：内部模型（subagent 等），客户端模型列表不展示
+}
+
+// modelMenuFunctions Trae CN 客户端 model_list_by_function 实际请求的 function 全集。
+var modelMenuFunctions = []string{
+	"personal_assistant",
+	"assistant",
+	"solo_agent",
+	"solo_agent_lite",
+	"solo_coder",
+	"solo_agent_remote",
+	"solo_work_lite",
+	"solo_work_remote",
+	"solo_design_lite",
+	"solo_design_remote",
+	"builder",
+}
+
+// modelFunctionPriority 同一模型出现在多个 function 分组时的归属优先级。
+var modelFunctionPriority = []string{
+	"solo_work_lite",
+	"solo_agent",
+	"solo_agent_lite",
+	"solo_coder",
+	"builder",
+	"solo_agent_remote",
+	"solo_work_remote",
+	"personal_assistant",
+	"assistant",
+	"solo_design_lite",
+	"solo_design_remote",
+}
+
+func modelFunctionRank(function string) int {
+	for i, fn := range modelFunctionPriority {
+		if fn == function {
+			return i
+		}
+	}
+	return len(modelFunctionPriority)
 }
 
 // modelConfigEntry get_detail_param / batch_get_detail_param 共用的模型条目字段。
@@ -788,6 +828,7 @@ type modelConfigEntry struct {
 	Reasoning *struct {
 		SupportThinking bool `json:"support_thinking"`
 	} `json:"reasoning_effort_config"`
+	RawChatFunction json.RawMessage `json:"raw_chat_function"`
 }
 
 // detailParamResp 两代菜单端点响应的兼容解析：
@@ -813,7 +854,7 @@ func (r *detailParamResp) listFor(function string) []modelConfigEntry {
 }
 
 // parseModelConfigs 把名单条目转成 ModelInfo。
-func parseModelConfigs(entries []modelConfigEntry) []ModelInfo {
+func parseModelConfigs(entries []modelConfigEntry, function string) []ModelInfo {
 	var out []ModelInfo
 	for _, cfg := range entries {
 		if cfg.ConfigName == "" {
@@ -843,9 +884,17 @@ func parseModelConfigs(entries []modelConfigEntry) []ModelInfo {
 		if cfg.Reasoning != nil {
 			supportThinking = cfg.Reasoning.SupportThinking
 		}
+		fn := function
+		if len(cfg.RawChatFunction) > 0 {
+			var rawFn string
+			if json.Unmarshal(cfg.RawChatFunction, &rawFn) == nil && strings.TrimSpace(rawFn) != "" {
+				fn = strings.TrimSpace(rawFn)
+			}
+		}
 		out = append(out, ModelInfo{
 			ID:              cfg.ConfigName,
 			Name:            cfg.DisplayConfig.DisplayName,
+			Function:        fn,
 			ContextWindow:   cw,
 			SupportThinking: supportThinking,
 			Rate:            rate,
@@ -857,10 +906,46 @@ func parseModelConfigs(entries []modelConfigEntry) []ModelInfo {
 	return out
 }
 
-// fetchModelsOnce legacy get_detail_param：旧请求体（服务端兼容保留）。
-func (c *Client) fetchModelsOnce(a *auth.Auth, ep string) ([]ModelInfo, error) {
+// mergeModelInfos 合并多 function 分组中的重复模型，按 function 优先级保留一份。
+func mergeModelInfos(infos []ModelInfo) []ModelInfo {
+	index := make(map[string]int, len(infos))
+	out := make([]ModelInfo, 0, len(infos))
+	for _, mi := range infos {
+		if mi.Function == "" {
+			mi.Function = Function
+		}
+		if i, ok := index[mi.ID]; ok {
+			if modelFunctionRank(mi.Function) < modelFunctionRank(out[i].Function) {
+				out[i] = mi
+			}
+			continue
+		}
+		index[mi.ID] = len(out)
+		out = append(out, mi)
+	}
+	return out
+}
+
+// parseFunctionModelConfigs 解析 batch 响应中的全部 function 分组（兼容顶层 legacy 形态）。
+func parseFunctionModelConfigs(resp *detailParamResp) []ModelInfo {
+	if len(resp.FunctionConfigs) == 0 {
+		return mergeModelInfos(parseModelConfigs(resp.ConfigInfoList, Function))
+	}
+	var all []ModelInfo
+	for _, fc := range resp.FunctionConfigs {
+		fn := strings.TrimSpace(fc.Function)
+		if fn == "" {
+			fn = Function
+		}
+		all = append(all, parseModelConfigs(fc.ConfigInfoList, fn)...)
+	}
+	return mergeModelInfos(all)
+}
+
+// fetchModelsOnceContext legacy get_detail_param：旧请求体（服务端兼容保留）。
+func (c *Client) fetchModelsOnceContext(ctx context.Context, a *auth.Auth, ep, function string) ([]ModelInfo, error) {
 	body := map[string]any{
-		"function":            Function,
+		"function":            function,
 		"config_names":        nil,
 		"need_prompt":         false,
 		"current_config_info": nil,
@@ -869,7 +954,7 @@ func (c *Client) fetchModelsOnce(a *auth.Auth, ep string) ([]ModelInfo, error) {
 		"agent_type":          nil,
 	}
 	raw, _ := json.Marshal(body)
-	req, err := http.NewRequest(http.MethodPost, c.agentBase()+ep, bytes.NewReader(raw))
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.agentBase()+ep, bytes.NewReader(raw))
 	if err != nil {
 		return nil, err
 	}
@@ -882,20 +967,46 @@ func (c *Client) fetchModelsOnce(a *auth.Auth, ep string) ([]ModelInfo, error) {
 	if err := json.Unmarshal(data, &resp); err != nil {
 		return nil, err
 	}
-	out := parseModelConfigs(resp.listFor(Function))
+	out := parseModelConfigs(resp.listFor(function), function)
 	if len(out) == 0 {
-		return nil, fmt.Errorf("models api returned empty list")
+		return nil, fmt.Errorf("models api returned empty list for function %s", function)
 	}
 	return out, nil
 }
 
-// fetchModelsBatch 真机 1.107.1 的 batch 协议（2026-10-25 生产验证通过）：
+// fetchModelsLegacyContext 回退路径同样遍历客户端完整 function 集，避免只拉到 solo_work_lite。
+func (c *Client) fetchModelsLegacyContext(ctx context.Context, a *auth.Auth) ([]ModelInfo, error) {
+	var all []ModelInfo
+	var lastErr error
+	for _, fn := range modelMenuFunctions {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		infos, err := c.fetchModelsOnceContext(ctx, a, EpModels, fn)
+		if err != nil {
+			lastErr = err
+			continue
+		}
+		all = append(all, infos...)
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if len(all) == 0 {
+		if lastErr != nil {
+			return nil, fmt.Errorf("legacy models fallback: %w", lastErr)
+		}
+		return nil, fmt.Errorf("legacy models fallback returned empty list")
+	}
+	return mergeModelInfos(all), nil
+}
+
+// fetchModelsBatchContext 真机 1.107.1 的 batch 协议（2026-10-25 生产验证通过）：
 // 请求体 serde camelCase（DLL/原生日志里的蛇形是 Rust 字段名），modeType/accessType
-// 为 PascalCase 枚举字符串；响应 function_configs[].config_info_list。
-// functions 传网关自己的通道（solo_work_lite，实测与 legacy 名单一致，48 模型）。
-func (c *Client) fetchModelsBatch(a *auth.Auth) ([]ModelInfo, error) {
+// 为 PascalCase 枚举字符串；响应 function_configs[].config_info_list 按 function 分组。
+func (c *Client) fetchModelsBatchContext(ctx context.Context, a *auth.Auth) ([]ModelInfo, error) {
 	body := map[string]any{
-		"functions":              []string{Function},
+		"functions":              modelMenuFunctions,
 		"agentType":              "",
 		"currentConfigInfo":      map[string]any{"configName": "", "isCustomModel": false},
 		"modeType":               "Manual",
@@ -904,7 +1015,7 @@ func (c *Client) fetchModelsBatch(a *auth.Auth) ([]ModelInfo, error) {
 		"abAutotestAdvancedMode": 0,
 	}
 	raw, _ := json.Marshal(body)
-	req, err := http.NewRequest(http.MethodPost, c.agentBase()+EpModelsBatch, bytes.NewReader(raw))
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.agentBase()+EpModelsBatch, bytes.NewReader(raw))
 	if err != nil {
 		return nil, err
 	}
@@ -917,23 +1028,33 @@ func (c *Client) fetchModelsBatch(a *auth.Auth) ([]ModelInfo, error) {
 	if err := json.Unmarshal(data, &resp); err != nil {
 		return nil, err
 	}
-	out := parseModelConfigs(resp.listFor(Function))
+	out := parseFunctionModelConfigs(&resp)
 	if len(out) == 0 {
-		return nil, fmt.Errorf("batch models: no config_info_list for function %s", Function)
+		return nil, fmt.Errorf("batch models: no config_info_list for functions %v", modelMenuFunctions)
 	}
 	return out, nil
 }
 
-// FetchModels 拉 SOLO 模型表。
-// 主力 = 真机 batch 端点（真实 body 已生产验证）；任何失败（HTTP 错误/解析失败/
-// 空表）回退 legacy get_detail_param，行为兜底不变。
-func (c *Client) FetchModels(a *auth.Auth) ([]ModelInfo, error) {
-	infos, batchErr := c.fetchModelsBatch(a)
-	if batchErr == nil {
+// FetchModelsContext 拉 SOLO 模型表（带 ctx 超时/取消）。
+// 主力 = 真机 batch 端点；任何失败（HTTP 错误/解析失败/空表）回退 legacy get_detail_param。
+func (c *Client) FetchModelsContext(ctx context.Context, a *auth.Auth) ([]ModelInfo, error) {
+	infos, batchErr := c.fetchModelsBatchContext(ctx, a)
+	if batchErr == nil && len(infos) > 0 {
 		return infos, nil
 	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if batchErr == nil {
+		batchErr = fmt.Errorf("empty roster")
+	}
 	log.Printf("models: batch endpoint failed (%v) — fallback to %s", batchErr, EpModels)
-	return c.fetchModelsOnce(a, EpModels)
+	return c.fetchModelsLegacyContext(ctx, a)
+}
+
+// FetchModels 兼容旧调用（无 ctx 预算）。
+func (c *Client) FetchModels(a *auth.Auth) ([]ModelInfo, error) {
+	return c.FetchModelsContext(context.Background(), a)
 }
 
 // ugCheckinBody status/claim 的请求体。

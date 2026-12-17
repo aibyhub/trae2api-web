@@ -16,7 +16,7 @@ import (
 //  1. messages: content 字符串 → [{"type":"text","text":...}]；已是数组 → 透传
 //  2. stream: 强制 true（非流式由服务端聚合）
 //  3. model → config_name + model
-//  4. function: 固定 "solo_work_lite"
+//  4. function: 保留调用方指定值，缺省 "solo_work_lite"（handler 按模型所属分组写入）
 //  5. tools/tool_choice: 归一化（"none" 删 tools；auto/required 保留；function 提取 name）
 func PrepareBody(src []byte) []byte {
 	if len(src) == 0 {
@@ -27,7 +27,12 @@ func PrepareBody(src []byte) []byte {
 		return src
 	}
 	obj["stream"] = true
-	obj["function"] = Function
+	fn, _ := obj["function"].(string)
+	fn = strings.TrimSpace(fn)
+	if fn == "" {
+		fn = Function
+	}
+	obj["function"] = fn
 
 	if msgs, ok := obj["messages"].([]any); ok {
 		for _, mi := range msgs {
