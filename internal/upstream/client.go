@@ -409,20 +409,29 @@ func (c *Client) ProbeProxy(proxyURL string, timeout time.Duration) ProxyProbeRe
 	return res
 }
 
+const modelsReadLimit = 16 << 20
+
 // doJSON 发请求并解 JSON；HTTP 非 2xx 时返回带 body 片段的 *Error。
 // 传输客户端按账号代理解析（clientFor）。
 func (c *Client) doJSON(req *http.Request, a *auth.Auth) (json.RawMessage, error) {
+	return c.doJSONLimit(req, a, 1<<20)
+}
+
+func (c *Client) doJSONLimit(req *http.Request, a *auth.Auth, limit int64) (json.RawMessage, error) {
 	hc, _ := c.clientFor(a)
 	resp, err := hc.Do(req)
 	if err != nil {
 		return nil, err
 	}
 	defer resp.Body.Close()
-	raw, rerr := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	raw, rerr := io.ReadAll(io.LimitReader(resp.Body, limit+1))
 	if rerr != nil {
 		// 响应体中途断流：按传输层错误上报（走出口隔离，不计账号错误），
 		// 不再拿截断 body 去解析出 "parse" 错误错记到账号头上（2026-10-25 修复）。
 		return nil, fmt.Errorf("read response body: %w", rerr)
+	}
+	if int64(len(raw)) > limit {
+		return nil, fmt.Errorf("response body exceeds %d bytes", limit)
 	}
 	if resp.StatusCode >= 400 {
 		kind := Classify(resp.StatusCode, string(raw))
@@ -959,7 +968,7 @@ func (c *Client) fetchModelsOnceContext(ctx context.Context, a *auth.Auth, ep, f
 		return nil, err
 	}
 	SOLOHeaders(req, a, false)
-	data, err := c.doJSON(req, a)
+	data, err := c.doJSONLimit(req, a, modelsReadLimit)
 	if err != nil {
 		return nil, err
 	}
@@ -1020,7 +1029,7 @@ func (c *Client) fetchModelsBatchContext(ctx context.Context, a *auth.Auth) ([]M
 		return nil, err
 	}
 	SOLOHeaders(req, a, false)
-	data, err := c.doJSON(req, a)
+	data, err := c.doJSONLimit(req, a, modelsReadLimit)
 	if err != nil {
 		return nil, err
 	}

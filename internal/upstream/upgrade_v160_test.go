@@ -135,6 +135,32 @@ func TestFetchModelsBatchSuccess(t *testing.T) {
 	}
 }
 
+func TestFetchModelsBatchLargeResponse(t *testing.T) {
+	calls := 0
+	c := testClient(func(r *http.Request) (*http.Response, error) {
+		calls++
+		if r.URL.Path != EpModelsBatch {
+			return nil, fmt.Errorf("unexpected legacy fallback: %s", r.URL.Path)
+		}
+		pad := strings.Repeat("x", 1<<20+1024)
+		body := fmt.Sprintf(`{"client_config":%q,"function_configs":[
+			{"function":"solo_work_lite","config_info_list":[{"config_name":"glm-5.2"}]},
+			{"function":"solo_agent","config_info_list":[{"config_name":"Kuka-T"}]}
+		]}`, pad)
+		return jsonResp(200, body), nil
+	})
+	infos, err := c.FetchModels(&auth.Auth{AccessToken: "at"})
+	if err != nil {
+		t.Fatalf("large batch fetch failed: %v", err)
+	}
+	if calls != 1 {
+		t.Fatalf("large batch calls=%d want 1 (no legacy fallback)", calls)
+	}
+	if len(infos) != 2 {
+		t.Fatalf("large batch models=%d want 2: %+v", len(infos), infos)
+	}
+}
+
 // --- P1-4 x-custom-trace-id / x-flow-traceparent（真机形态，2026-10-25 对齐）---
 
 func TestSoloTraceHeaders(t *testing.T) {

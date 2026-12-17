@@ -99,9 +99,9 @@ go build -o trae2api-web ./cmd/server
 - **安全脱敏**：前端展示严格脱敏（仅显示前缀与长度），写操作（导入、删除、修改）均受 `TW2A_API_KEY` 保护。
 - **成功/取消/失败三态**（v1.7.7 起）：客户端主动断开（用户点停止、关页面、下游 new-api 超时取消）记为 `canceled`，单独计数、**不计入失败率与错误透视**，明细里仍完整保留错误原文供排查。
 
-### 模型菜单与 function 路由（v1.7.8 起）
+### 模型菜单与 function 路由（v1.7.8 起，v1.7.9 修复大响应截断）
 
-- **按真实 function 拉取**：`batch_get_detail_param` 一次请求 11 个客户端 function；响应按 `function_configs[].function` 分组解析，单模型可用 `raw_chat_function` 覆盖所属分组。
+- **按真实 function 拉取**：`batch_get_detail_param` 一次请求 11 个客户端 function；响应按 `function_configs[].function` 分组解析，单模型可用 `raw_chat_function` 覆盖所属分组。模型清单响应读取上限 16MB（11 分组实测约 3MB，旧 1MB 上限会截断导致整单回退）。
 - **去重与保留**：同一模型出现在多个 function 时按 `solo_work_lite > solo_agent > solo_agent_lite > solo_coder > builder > ...` 保留一个；`restricted` / `upgrade_required` 等加锁模型不丢弃。
 - **实时刷新**：启动立即拉取，后台每分钟刷新；`/v1/models` 缓存超过 30s 时同步刷新（单次最多 10s），失败保留旧菜单或静态兜底。
 - **聊天路由**：按模型缓存中的 function 写入上游请求，并覆盖客户端传入值；未知模型回落 `solo_work_lite`。聊天热路径仍零菜单 IO。
