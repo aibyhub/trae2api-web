@@ -814,12 +814,17 @@ func modelFunctionRank(function string) int {
 
 // modelConfigEntry get_detail_param / batch_get_detail_param 共用的模型条目字段。
 type modelConfigEntry struct {
-	ConfigName    string `json:"config_name"`
-	IsCustomModel bool   `json:"is_custom_model"`
-	Invisible     bool   `json:"is_invisible_to_user"`
-	DisplayConfig struct {
+	ConfigName      string          `json:"config_name"`
+	ConfigSwitch    *bool           `json:"config_switch"`
+	Usage           string          `json:"usage"`
+	IsCustomModel   bool            `json:"is_custom_model"`
+	CustomModelType string          `json:"custom_model_type"`
+	CustomModels    json.RawMessage `json:"custom_models"`
+	Invisible       bool            `json:"is_invisible_to_user"`
+	DisplayConfig   struct {
 		DisplayName   string `json:"display_name"`
 		FeeModelLevel int    `json:"fee_model_level"`
+		IsCustomModel bool   `json:"is_custom_model"`
 	} `json:"display_config"`
 	// display_contact_config 是内嵌 JSON 字符串，consumption_rate.data.rate
 	// 为该模型的官方积分消耗倍率（实测 glm-5.2 rate=0.78 等）。
@@ -862,11 +867,43 @@ func (r *detailParamResp) listFor(function string) []modelConfigEntry {
 	return r.ConfigInfoList
 }
 
-// parseModelConfigs 把名单条目转成 ModelInfo。
+// hasCustomModels 判断 custom_models 是否承载了自定义模型配置（null/空集合视为无）。
+func hasCustomModels(raw json.RawMessage) bool {
+	s := strings.TrimSpace(string(raw))
+	return s != "" && s != "null" && s != "[]" && s != "{}"
+}
+
+// isUserFacingChatModel 按上游动态字段筛选客户端可见的官方聊天模型：
+// usage=chat_completion（旧响应缺 usage 时按兼容放行）、开关未关闭、非自定义
+// （is_custom_model / display_config.is_custom_model / custom_models /
+// custom_model_type）、非内部不可见、display_name 非空。
+func isUserFacingChatModel(cfg modelConfigEntry) bool {
+	if cfg.ConfigName == "" {
+		return false
+	}
+	if cfg.ConfigSwitch != nil && !*cfg.ConfigSwitch {
+		return false
+	}
+	if cfg.Usage != "" && cfg.Usage != "chat_completion" {
+		return false
+	}
+	if cfg.IsCustomModel || cfg.DisplayConfig.IsCustomModel {
+		return false
+	}
+	if strings.TrimSpace(cfg.CustomModelType) != "" || hasCustomModels(cfg.CustomModels) {
+		return false
+	}
+	if cfg.Invisible || strings.TrimSpace(cfg.DisplayConfig.DisplayName) == "" {
+		return false
+	}
+	return true
+}
+
+// parseModelConfigs 把名单条目转成 ModelInfo（仅保留用户可见官方聊天模型）。
 func parseModelConfigs(entries []modelConfigEntry, function string) []ModelInfo {
 	var out []ModelInfo
 	for _, cfg := range entries {
-		if cfg.ConfigName == "" {
+		if !isUserFacingChatModel(cfg) {
 			continue
 		}
 		rate := 0.0

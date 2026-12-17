@@ -235,21 +235,21 @@ func TestModelsEndpoint(t *testing.T) {
 		t.Errorf("object=%v", resp["object"])
 	}
 	data := resp["data"].([]any)
-	// 静态兜底表 = 32 个 config_name + 5 条 OpenAI 风格别名（2026-10-22）
-	// + 13 条 1.107.1 逆向补齐（2026-10-25：glm-5.1/5v-turbo、DeepSeek-V3.1、
-	// kimi-k2.5、minimax-m2.5/2.7/3.1-flash、qwen-3.5/3.6-plus、qwen3.8-flash/max、
-	// seed-2.1-pro-evolving、Doubao-Seed-Evolving，见 docs/RESEARCH-CLIENT-REVERSE.md §5）。
-	if len(data) != 50 {
-		t.Errorf("models count=%d want 50", len(data))
+	if len(data) != len(staticModels) {
+		t.Errorf("models count=%d want %d", len(data), len(staticModels))
 	}
 	found := false
 	aliasFound := false
 	for _, m := range data {
-		if m.(map[string]any)["id"] == "glm-5.2" {
+		id := m.(map[string]any)["id"].(string)
+		if id == "glm-5.2" {
 			found = true
 		}
-		if m.(map[string]any)["id"] == "glm-5.3-flash" {
+		if id == "glm-5.3-flash" {
 			aliasFound = true
+		}
+		if strings.HasPrefix(id, "custom_model_") || id == "summary" || id == "browser_use_subagent" {
+			t.Errorf("static fallback must not expose custom/internal model %q", id)
 		}
 	}
 	if !found {

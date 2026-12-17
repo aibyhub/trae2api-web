@@ -144,8 +144,8 @@ func TestFetchModelsBatchLargeResponse(t *testing.T) {
 		}
 		pad := strings.Repeat("x", 1<<20+1024)
 		body := fmt.Sprintf(`{"client_config":%q,"function_configs":[
-			{"function":"solo_work_lite","config_info_list":[{"config_name":"glm-5.2"}]},
-			{"function":"solo_agent","config_info_list":[{"config_name":"Kuka-T"}]}
+			{"function":"solo_work_lite","config_info_list":[{"config_name":"glm-5.2","usage":"chat_completion","display_config":{"display_name":"GLM 5.2"}}]},
+			{"function":"solo_agent","config_info_list":[{"config_name":"Kuka-T","usage":"chat_completion","display_config":{"display_name":"Kuka-T"}}]}
 		]}`, pad)
 		return jsonResp(200, body), nil
 	})
@@ -158,6 +158,91 @@ func TestFetchModelsBatchLargeResponse(t *testing.T) {
 	}
 	if len(infos) != 2 {
 		t.Fatalf("large batch models=%d want 2: %+v", len(infos), infos)
+	}
+}
+
+func TestFetchModelsFiltersNonUserFacingEntries(t *testing.T) {
+	c := testClient(func(r *http.Request) (*http.Response, error) {
+		if r.URL.Path != EpModelsBatch {
+			return nil, fmt.Errorf("unexpected path %s", r.URL.Path)
+		}
+		return jsonResp(200, `{"function_configs":[
+			{"function":"solo_agent","config_info_list":[
+				{"config_name":"glm-5.4","usage":"chat_completion","config_switch":true,"display_config":{"display_name":"GLM-5.4"}},
+				{"config_name":"Doubao-Seed-2.1-Pro","usage":"chat_completion","is_invisible_to_user":true,"display_config":{"display_name":"Doubao 2.1 Pro"}},
+				{"config_name":"custom_model_tokenpony_glm_5_3","usage":"custom_model","custom_models":["tokenpony//glm-5.3"],"display_config":{"display_name":""}},
+				{"config_name":"custom_model_gemini","usage":"custom_model","custom_models":["provider//m"],"custom_model_type":"gemini3","display_config":{"display_name":"Gemini-3.1-Pro-Preview"}},
+				{"config_name":"summary","usage":"summary","display_config":{"display_name":""}},
+				{"config_name":"title-helper","usage":"title_generation","display_config":{"display_name":"Title Helper"}},
+				{"config_name":"switched-off","usage":"chat_completion","config_switch":false,"display_config":{"display_name":"Off"}},
+				{"config_name":"flag-custom","usage":"chat_completion","is_custom_model":true,"display_config":{"display_name":"Flag Custom"}},
+				{"config_name":"display-flag-custom","usage":"chat_completion","display_config":{"display_name":"Display Flag","is_custom_model":true}},
+				{"config_name":"legacy-custom-list","display_config":{"display_name":"Legacy Custom"},"custom_models":["a//b"]},
+				{"config_name":"unnamed","usage":"chat_completion","display_config":{"display_name":"  "}},
+				{"config_name":"legacy-visible","display_config":{"display_name":"Legacy Visible"}}
+			]},
+			{"function":"builder","config_info_list":[
+				{"config_name":"Doubao-Seed-2.1-Pro","usage":"chat_completion","display_config":{"display_name":"Doubao 2.1 Pro"}}
+			]}
+		]}`), nil
+	})
+	infos, err := c.FetchModels(&auth.Auth{AccessToken: "at"})
+	if err != nil {
+		t.Fatalf("batch fetch failed: %v", err)
+	}
+	got := make(map[string]ModelInfo, len(infos))
+	for _, mi := range infos {
+		got[mi.ID] = mi
+	}
+	if len(got) != 3 {
+		t.Fatalf("filtered infos=%d want 3: %+v", len(got), infos)
+	}
+	for _, id := range []string{"glm-5.4", "legacy-visible", "Doubao-Seed-2.1-Pro"} {
+		if _, ok := got[id]; !ok {
+			t.Errorf("visible model %s dropped: %+v", id, infos)
+		}
+	}
+	if fn := got["Doubao-Seed-2.1-Pro"].Function; fn != "builder" {
+		t.Errorf("invisible solo_agent copy must not override builder copy: function=%s", fn)
+	}
+	for _, id := range []string{
+		"custom_model_tokenpony_glm_5_3", "custom_model_gemini", "summary", "title-helper",
+		"switched-off", "flag-custom", "display-flag-custom", "legacy-custom-list", "unnamed",
+	} {
+		if _, ok := got[id]; ok {
+			t.Errorf("non user-facing model %s must be filtered: %+v", id, got[id])
+		}
+	}
+}
+
+func TestFetchModelsLegacyFiltersNonUserFacingEntries(t *testing.T) {
+	calls := 0
+	c := testClient(func(r *http.Request) (*http.Response, error) {
+		calls++
+		switch r.URL.Path {
+		case EpModelsBatch:
+			return jsonResp(500, `{"error":"batch down"}`), nil
+		case EpModels:
+			return jsonResp(200, `{"config_info_list":[
+				{"config_name":"glm-5.4","usage":"chat_completion","display_config":{"display_name":"GLM-5.4"}},
+				{"config_name":"custom_model_1M","usage":"custom_model","custom_models":["x"],"display_config":{"display_name":""}},
+				{"config_name":"summary","usage":"summary","display_config":{"display_name":""}},
+				{"config_name":"custom_template","usage":"custom_model","custom_model_type":"gpt5","display_config":{"display_name":"GPT-5"}},
+				{"config_name":"invisible-chat","usage":"chat_completion","is_invisible_to_user":true,"display_config":{"display_name":"Invisible"}},
+				{"config_name":"custom_model_legacy","display_config":{"display_name":"Legacy Custom"},"custom_models":["a//b"]}
+			]}`), nil
+		}
+		return nil, fmt.Errorf("unexpected path %s", r.URL.Path)
+	})
+	infos, err := c.FetchModels(&auth.Auth{AccessToken: "at"})
+	if err != nil {
+		t.Fatalf("legacy fetch failed: %v", err)
+	}
+	if want := 1 + len(modelMenuFunctions); calls != want {
+		t.Fatalf("calls=%d want %d", calls, want)
+	}
+	if len(infos) != 1 || infos[0].ID != "glm-5.4" || infos[0].Function != "solo_work_lite" {
+		t.Fatalf("legacy filter wrong: %+v", infos)
 	}
 }
 

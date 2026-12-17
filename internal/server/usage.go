@@ -685,11 +685,6 @@ func (h *Handler) nicknameFor(uid string) string {
 	return ""
 }
 
-// drNonOfficialModels 非 Trae 官方面向用户的 config 条目：套餐伪模型
-// （free-stack/combo，无独立倍率）与内部工具模型（summary = 会话标题生成）。
-// 上游 is_invisible_to_user 对它们不生效（字段缺失），按 id 显式剔除。
-var drNonOfficialModels = map[string]bool{"free-stack": true, "combo": true, "summary": true}
-
 // adminUsageDetail GET /admin/api/usage/detail?day=YYYY-MM-DD&ts=<unix ms>&uid=<uid>：
 // 返回单笔请求的完整明细（上游请求参数、返回内容、系统提示词）。
 // 兜底链：day 缺失/查无 → 按服务器时区从 ts 重算日期重试 → 仍无则返回 usage 行
@@ -744,20 +739,17 @@ func (h *Handler) adminUsageDetail(w http.ResponseWriter, r *http.Request) {
 	writeOpenAIError(w, http.StatusNotFound, "not_found", "明细档案不存在（已过 30 天保留期，且使用记录中无对应行）")
 }
 
-// adminRatesGet GET /admin/api/rates：官方模型倍率表（get_detail_param
+// adminRatesGet GET /admin/api/rates：官方模型倍率表（菜单条目
 // display_contact_config.consumption_rate，上游定义，只读）。
-// 只列 Trae 自带模型：剔除自定义占位（is_custom_model）、内部模型
-// （is_invisible_to_user，如 subagent）与套餐伪模型（free-stack/combo）；
-// 按倍率升序（未知倍率垫底）。
+// 自定义/内部/非聊天模型已在菜单解析阶段按上游字段动态剔除，
+// 本端点直接展示缓存，与 /v1/models 同源；按倍率升序（未知倍率垫底）。
 func (h *Handler) adminRatesGet(w http.ResponseWriter, r *http.Request) {
 	// 只读菜单缓存（零网络 IO）：面板任意刷新页面都不该触发上游拉取；
 	// 菜单更新走「立即刷新」按钮（/admin/api/models/refresh）与每日后台定时。
 	infos := cachedModelInfos()
 	out := make([]map[string]any, 0, len(infos))
 	for _, mi := range infos {
-		// 自定义占位：is_custom_model 标记 + custom_model_ 前缀双保险
-		// （实测 CN 上游对 custom_model_* 的 is_custom_model 仍为 false）
-		if mi.Custom || mi.Invisible || strings.HasPrefix(mi.ID, "custom_model_") || drNonOfficialModels[mi.ID] {
+		if mi.Custom || mi.Invisible {
 			continue
 		}
 		out = append(out, map[string]any{
@@ -775,5 +767,5 @@ func (h *Handler) adminRatesGet(w http.ResponseWriter, r *http.Request) {
 		}
 		return ri < rj // 升序
 	})
-	writeJSON(w, http.StatusOK, map[string]any{"models": out, "fetched_from": "upstream get_detail_param"})
+	writeJSON(w, http.StatusOK, map[string]any{"models": out, "fetched_from": "upstream batch_get_detail_param"})
 }

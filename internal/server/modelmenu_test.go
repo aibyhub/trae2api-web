@@ -54,7 +54,7 @@ const detailOK = `{"config_info_list":[` +
 	`"display_config":{"display_name":"GLM 5.2","fee_model_level":3},` +
 	`"display_contact_config":"{\"consumption_rate\":{\"enable\":true,\"data\":{\"rate\":0.5}}}",` +
 	`"model_detail_list":[{"model_name":"glm-5.2"}]},` +
-	`{"config_name":"m1"}` +
+	`{"config_name":"m1","usage":"chat_completion","display_config":{"display_name":"M1"}}` +
 	`]}`
 const detailBad = `<html>gateway junk</html>`
 
@@ -364,6 +364,97 @@ func TestAdminModelsRefreshEndpoint(t *testing.T) {
 	// 失败不清缓存： 成功后缓存 2 条；失败保留 = count 仍为 2（stale menu preserved）。
 	if got := e["count"].(float64); got != 2 {
 		t.Fatalf("count after failed refresh=%v want 2 (stale menu preserved)", got)
+	}
+}
+
+// TestModelsAndAdminRatesConsistent 上游动态过滤后，/v1/models 与
+// /admin/api/rates 同源一致，且不含自定义/内部/非聊天模型。
+func TestModelsAndAdminRatesConsistent(t *testing.T) {
+	clearMenuCache(t)
+	defer clearMenuCache(t)
+	const batchBody = `{"function_configs":[
+		{"function":"solo_agent","config_info_list":[
+			{"config_name":"glm-5.4","usage":"chat_completion","display_config":{"display_name":"GLM-5.4"},"display_contact_config":"{\"consumption_rate\":{\"enable\":true,\"data\":{\"rate\":0.8}}}"},
+			{"config_name":"custom_model_tokenpony_glm_5_3","usage":"custom_model","custom_models":["tokenpony//glm-5.3"],"display_config":{"display_name":""}},
+			{"config_name":"summary","usage":"summary","display_config":{"display_name":""}},
+			{"config_name":"hidden-chat","usage":"chat_completion","is_invisible_to_user":true,"display_config":{"display_name":"Hidden"}}
+		]},
+		{"function":"builder","config_info_list":[
+			{"config_name":"qwen-3.7-plus","usage":"chat_completion","display_config":{"display_name":"Qwen 3.7 Plus"}}
+		]}
+	]}`
+	up, _ := newCountingUpstream(t, func(r *http.Request) (*http.Response, error) {
+		if r.URL.Path != upstream.EpModelsBatch {
+			return nil, errors.New("unexpected legacy fetch: " + r.URL.Path)
+		}
+		return jsonResp(batchBody), nil
+	})
+	h := NewHandler(Config{
+		Pool:     testPoolWith(&auth.Auth{UID: "u1", AccessToken: "at", ExpiresAt: 9999999999}),
+		Upstream: up,
+		APIKey:   "test-key",
+	})
+	if n, err := h.refreshModelMenu(); err != nil || n != 2 {
+		t.Fatalf("refresh n=%d err=%v want 2/nil", n, err)
+	}
+
+	var modelsResp struct {
+		Data []struct {
+			ID string `json:"id"`
+		} `json:"data"`
+	}
+	req := httptest.NewRequest("GET", "/v1/models", nil)
+	req.Header.Set("Authorization", "Bearer test-key")
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != 200 {
+		t.Fatalf("/v1/models code=%d body=%s", rec.Code, rec.Body)
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &modelsResp); err != nil {
+		t.Fatalf("models decode: %v body=%s", err, rec.Body)
+	}
+	modelIDs := map[string]bool{}
+	for _, m := range modelsResp.Data {
+		modelIDs[m.ID] = true
+	}
+
+	var ratesResp struct {
+		Models []struct {
+			ID string `json:"id"`
+		} `json:"models"`
+	}
+	req = httptest.NewRequest("GET", "/admin/api/rates", nil)
+	req.Header.Set("Authorization", "Bearer test-key")
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != 200 {
+		t.Fatalf("/admin/api/rates code=%d body=%s", rec.Code, rec.Body)
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &ratesResp); err != nil {
+		t.Fatalf("rates decode: %v body=%s", err, rec.Body)
+	}
+	rateIDs := map[string]bool{}
+	for _, m := range ratesResp.Models {
+		rateIDs[m.ID] = true
+	}
+
+	if len(modelIDs) != 2 || len(rateIDs) != 2 {
+		t.Fatalf("models=%v rates=%v want exactly 2 official chat models", modelIDs, rateIDs)
+	}
+	for id := range modelIDs {
+		if !rateIDs[id] {
+			t.Errorf("model %s missing from /admin/api/rates: %v", id, rateIDs)
+		}
+	}
+	for id := range rateIDs {
+		if !modelIDs[id] {
+			t.Errorf("rate %s missing from /v1/models: %v", id, modelIDs)
+		}
+	}
+	for _, id := range []string{"glm-5.4", "qwen-3.7-plus"} {
+		if !modelIDs[id] {
+			t.Errorf("official model %s missing: %v", id, modelIDs)
+		}
 	}
 }
 
