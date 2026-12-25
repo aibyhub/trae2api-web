@@ -3,6 +3,7 @@ package upstream
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http/httptest"
 	"strings"
@@ -296,6 +297,60 @@ func TestStreamReturnsAtErrorBeforeContextCancel(t *testing.T) {
 	//（否则下游会收到两个 finish_reason / 两段内容）。
 	if n := strings.Count(body, `"finish_reason":"stop"`); n != 1 {
 		t.Errorf("error 终态 chunk 应恰好 1 个（上游随后的 done 不得再写 chunk），got %d: %q", n, body)
+	}
+}
+
+func TestStreamWithHooksRetrySuppressesErrorBeforeOutput(t *testing.T) {
+	raw := "event:error\ndata:{\"code\":4011,\"message\":\"rate limited\"}\n\n"
+	rec := httptest.NewRecorder()
+	var got *SOLOStreamError
+	retryCalled := false
+	err := StreamWithHooksRetry(rec, strings.NewReader(raw), "glm-5.2",
+		func(se *SOLOStreamError) { got = se }, nil, nil,
+		func(se *SOLOStreamError) bool {
+			retryCalled = true
+			return se.Code == 4011
+		})
+	var se *SOLOStreamError
+	if !errors.As(err, &se) {
+		t.Fatalf("want SOLOStreamError to allow failover, got %v", err)
+	}
+	if got == nil || got != se || !retryCalled {
+		t.Fatalf("onErr/retry callback mismatch: got=%+v se=%+v retryCalled=%v", got, se, retryCalled)
+	}
+	if se.TerminalWritten {
+		t.Fatal("suppressed error must not mark terminal as written")
+	}
+	if rec.Body.Len() != 0 {
+		t.Fatalf("no terminal frame should be written before failover, body=%q", rec.Body.String())
+	}
+}
+
+func TestStreamWithHooksRetryAfterOutputKeepsTerminal(t *testing.T) {
+	raw := "event:output\ndata:{\"response\":\"partial\"}\n\n" +
+		"event:error\ndata:{\"code\":4011,\"message\":\"rate limited\"}\n\n"
+	rec := httptest.NewRecorder()
+	var got *SOLOStreamError
+	retryCalled := false
+	err := StreamWithHooksRetry(rec, strings.NewReader(raw), "glm-5.2",
+		func(se *SOLOStreamError) { got = se }, nil, nil,
+		func(se *SOLOStreamError) bool {
+			retryCalled = true
+			return true
+		})
+	if err != nil {
+		t.Fatalf("after output, error should keep original nil return, got %v", err)
+	}
+	if retryCalled {
+		t.Fatal("retry callback must not be consulted after a chunk was written")
+	}
+	if got == nil || !got.TerminalWritten {
+		t.Fatalf("terminal frame should be written after output: %+v", got)
+	}
+	body := rec.Body.String()
+	if !strings.Contains(body, "partial") || !strings.Contains(body, "solo error code=4011") ||
+		strings.Count(body, "data: [DONE]") != 1 {
+		t.Fatalf("unexpected terminal body=%q", body)
 	}
 }
 

@@ -196,13 +196,16 @@ func TestRefreshTokenUsesAuthApiHost(t *testing.T) {
 }
 
 func TestChatStreamSendsHeadersAndRewritesBody(t *testing.T) {
-	var gotAuth, gotUID, gotAppID, gotIdeVer string
+	var gotAuth, gotUID, gotAppID, gotIdeVer, gotAppVer, gotIdeVerCode, gotAppVerCode string
 	var gotBody []byte
 	c := testClient(func(r *http.Request) (*http.Response, error) {
 		gotAuth = r.Header.Get("Authorization")
 		gotUID = r.Header.Get("X-Uid")
 		gotAppID = r.Header.Get("X-App-Id")
 		gotIdeVer = r.Header.Get("X-Ide-Version")
+		gotAppVer = r.Header.Get("X-App-Version")
+		gotIdeVerCode = r.Header.Get("X-Ide-Version-Code")
+		gotAppVerCode = r.Header.Get("X-App-Version-Code")
 		gotBody, _ = io.ReadAll(r.Body)
 		return &http.Response{
 			StatusCode: 200,
@@ -222,8 +225,11 @@ func TestChatStreamSendsHeadersAndRewritesBody(t *testing.T) {
 	if gotAuth != "Cloud-IDE-JWT at" || gotUID != "u1" {
 		t.Errorf("headers: auth=%q uid=%q", gotAuth, gotUID)
 	}
-	if gotAppID != AppID || gotIdeVer != IdeVersion {
-		t.Errorf("app headers: appid=%q idever=%q", gotAppID, gotIdeVer)
+	if gotAppID != AppID || gotIdeVer != SoloAppVersion || gotAppVer != SoloAppVersion {
+		t.Errorf("app headers: appid=%q idever=%q appver=%q", gotAppID, gotIdeVer, gotAppVer)
+	}
+	if gotIdeVerCode != SoloVersionCode || gotAppVerCode != SoloVersionCode {
+		t.Errorf("version codes: ide=%q app=%q want %q", gotIdeVerCode, gotAppVerCode, SoloVersionCode)
 	}
 	if !bytes.Contains(gotBody, []byte(`"stream":true`)) || !bytes.Contains(gotBody, []byte(`"function":"solo_work_lite"`)) {
 		t.Errorf("body not rewritten: %s", gotBody)

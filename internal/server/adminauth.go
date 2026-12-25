@@ -166,6 +166,7 @@ func (h *Handler) adminSessionGet(w http.ResponseWriter, r *http.Request) {
 		"auth_required": h.cfg.AdminPassword != "",
 		"authenticated": h.adminAuthorized(r),
 		"has_api_key":   h.cfg.APIKey != "",
+		"version":       Version,
 	})
 }
 

@@ -21,8 +21,8 @@ func TestNewDeviceIDFormat(t *testing.T) {
 		if !IsDecimalDeviceID(id) {
 			t.Fatalf("generated %q not accepted by IsDecimalDeviceID", id)
 		}
-		if len(id) != 16 || id[0] < '2' || id[0] > '7' {
-			t.Fatalf("generated %q violates 16-digit / 2-7 leading rule", id)
+		if len(id) != 15 || id[0] < '1' || id[0] > '9' {
+			t.Fatalf("generated %q violates 15-digit / 1-9 leading rule", id)
 		}
 		seen[id] = true
 	}

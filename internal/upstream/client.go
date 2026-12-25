@@ -149,6 +149,7 @@ type Client struct {
 	HeaderTimeout time.Duration
 
 	AgentHost string // https://trae-api-cn.mchost.guru
+	V3Host    string // https://api5-normal.mchost.guru (create_agent_task & image upload)
 	UgHost    string // https://api.trae.cn
 	OAuthHost string // https://api.trae.com.cn
 	ClientID  string // en1oxy7wnw8j9n

@@ -22,16 +22,16 @@ var decimalDeviceIDRe = regexp.MustCompile(`^[0-9]{12,20}$`)
 // IsDecimalDeviceID 报告 s 是否为上游接受的十进制设备号形态。
 func IsDecimalDeviceID(s string) bool { return decimalDeviceIDRe.MatchString(s) }
 
-// NewDeviceID 生成 16 位十进制设备号（首位 2-7，与实测可用的号段一致；
-// 真实客户端形态即 16 位十进制）。crypto/rand 驱动。
+// NewDeviceID 生成 15 位十进制设备号（首位 1-9，对齐 Trae CN 客户端 0.2.71+ 形态）。
+// crypto/rand 驱动。
 func NewDeviceID() (string, error) {
-	first, err := rand.Int(rand.Reader, big.NewInt(6))
+	first, err := rand.Int(rand.Reader, big.NewInt(9))
 	if err != nil {
 		return "", err
 	}
-	digits := make([]byte, 16)
-	digits[0] = '2' + byte(first.Int64())
-	for i := 1; i < 16; i++ {
+	digits := make([]byte, 15)
+	digits[0] = '1' + byte(first.Int64())
+	for i := 1; i < 15; i++ {
 		d, err := rand.Int(rand.Reader, big.NewInt(10))
 		if err != nil {
 			return "", err

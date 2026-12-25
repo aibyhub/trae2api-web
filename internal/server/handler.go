@@ -317,6 +317,8 @@ type Config struct {
 	Prompt PromptConfig
 	// SanitizeFingerprints 出站请求体黑名单指纹清洗开关（默认 true）。
 	SanitizeFingerprints bool
+	// AgentV3Mode agent-v3（create_agent_task）通道策略："auto"（默认）| "always" | "off"。
+	AgentV3Mode string
 	// MaxBodyMB 聊天请求体大小上限（MB），超过返回 413；<=0 = 默认 48。
 	MaxBodyMB int
 }
@@ -362,6 +364,10 @@ type Handler struct {
 	hangMu    sync.Mutex
 	hangHits  map[string][]time.Time // 按 config_name 记录出口故障时刻序列
 	hangUntil map[string]time.Time   // 熔断持有期截止（零值=不熔断）
+
+	// agent-v3（create_agent_task）账号级路由记忆：uid → 优先走 v3 的截止时刻（1 小时）。
+	v3Mu   sync.Mutex
+	v3Hold map[string]time.Time
 }
 
 // NewHandler 构建 handler。
@@ -435,6 +441,7 @@ func NewHandler(cfg Config) *Handler {
 		admin:     adminAuth{fails: map[string][]time.Time{}},
 		hangHits:  map[string][]time.Time{},
 		hangUntil: map[string]time.Time{},
+		v3Hold:    map[string]time.Time{},
 		usage:     NewUsageStore(filepath.Join(cfg.DataDir, "usage.jsonl")),
 		details:   NewDetailStore(filepath.Join(cfg.DataDir, "call-details"), int64(cfg.CallRetentionMB)*1024*1024),
 		proxies:   NewProxyPool(filepath.Join(cfg.DataDir, "proxies.json")),
@@ -547,6 +554,7 @@ func (h *Handler) healthz(w http.ResponseWriter, r *http.Request) {
 
 func (h *Handler) status(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{
+		"version":  Version,
 		"accounts": h.cfg.Pool.List(),
 	})
 }
@@ -993,6 +1001,7 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 	// 以前只能靠 error 文本反推故障类型，无法按 prompt 规模或终态原因告警。
 	var recTerminalReason string
 	var recFirstByteMs int64
+	recUpstreamURL := h.cfg.Upstream.AgentHost + upstream.EpChat
 	recAttempts := 0
 	// transientErrs 收集本次请求的**瞬时故障**（传输错误等中间态）。
 	//
@@ -1057,7 +1066,7 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 			TS:                time.Now().UnixMilli(),
 			UID:               recUID,
 			Model:             configName,
-			UpstreamURL:       h.cfg.Upstream.AgentHost + upstream.EpChat,
+			UpstreamURL:       recUpstreamURL,
 			RequestBody:       archiveBody(upstream.PrepareBody(body)),
 			SystemPrompt:      truncateStr(extractSystemPrompt(body), 8<<10),
 			ResponseContent:   truncateStr(recContent.String(), 16<<10),
@@ -1242,6 +1251,150 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 			// 正好在迭代结束执行，能覆盖 continue / break / return 所有路径。
 			defer cancelAttempt()
 		}
+		// finalizeV3 统一收尾 agent-v3 响应（成功或已写入流式终态）。
+		finalizeV3 := func(v3 v3AttemptOutcome, setHold bool) {
+			recUpstreamURL = h.v3EndpointURL()
+			if v3.firstByteMs > 0 {
+				recFirstByteMs = v3.firstByteMs
+			}
+			recUsage = v3.usage
+			if v3.content != "" {
+				recContent.Reset()
+				recContent.WriteString(v3.content)
+			}
+			if v3.reasoning != "" {
+				recReasoning.Reset()
+				recReasoning.WriteString(v3.reasoning)
+			}
+			if peek.Stream {
+				if v3.canceled {
+					recTerminalReason = "client_gone"
+					record("canceled", "客户端断开（下游取消）: "+shortErr(v3.err))
+				} else if v3.soloErr != nil && v3.soloErr.TerminalWritten {
+					switch v3.soloErr.Kind() {
+					case upstream.ErrSoftRate, upstream.ErrQuotaExhausted:
+						recTerminalReason = "rate_limited"
+					case upstream.ErrPlanLimit:
+						recTerminalReason = "plan_limit"
+					default:
+						recTerminalReason = "upstream_business_error"
+					}
+					record("error", v3.streamErrMsg)
+				} else if v3.err != nil {
+					msg := "agent-v3 上游流中断: " + shortErr(v3.err)
+					if v3.idleKilled {
+						recTerminalReason = "idle_kill"
+						msg = fmt.Sprintf("上游流内冻结（%v 无新事件，看门狗断流）: %v", h.cfg.StreamIdleTimeout, shortErr(v3.err))
+					} else if v3.budgetHit {
+						recTerminalReason = "relay_budget_exhausted"
+						msg = fmt.Sprintf("请求总预算耗尽（%v）：上游流被截断: %v", h.relayBudget, shortErr(v3.err))
+					} else {
+						recTerminalReason = "stream_error"
+					}
+					record("error", msg)
+					if sw != nil {
+						writeSSETerminalError(sw, msg, configName, terminalErrorCode(recTerminalReason))
+					}
+				} else {
+					if setHold {
+						h.setV3Hold(acct.UID, time.Now())
+					}
+					recTerminalReason = "ok"
+					h.cfg.Pool.NoteSuccess(acct.UID)
+					record("ok", "")
+				}
+				h.noteModelOK(configName)
+				return
+			}
+			if setHold {
+				h.setV3Hold(acct.UID, time.Now())
+			}
+			recTerminalReason = "ok"
+			h.cfg.Pool.NoteSuccess(acct.UID)
+			record("ok", "")
+			h.noteModelOK(configName)
+			writeJSON(w, http.StatusOK, v3.respJSON)
+		}
+
+		writeV3RequestRefusal := func(v3 v3AttemptOutcome) {
+			recUpstreamURL = h.v3EndpointURL()
+			recTerminalReason = "upstream_business_error"
+			msg := fmt.Sprintf("agent-v3 request rejected (http %d): %s", v3.status, strings.TrimSpace(string(v3.body)))
+			record("error", msg)
+			if sw != nil {
+				writeSSETerminalError(sw, msg, configName, "invalid_request")
+			} else {
+				writeOpenAIError(w, v3.status, "invalid_request", msg)
+			}
+		}
+
+		v3RetryBeforeOutput := func(se *upstream.SOLOStreamError) bool {
+			switch se.Kind() {
+			case upstream.ErrSoftRate, upstream.ErrQuotaExhausted:
+			default:
+				return false
+			}
+			if i+1 >= h.cfg.MaxRotate {
+				return false
+			}
+			if !rotateDeadline.IsZero() && time.Now().After(rotateDeadline) {
+				return false
+			}
+			return h.cfg.Pool.HasAvailable(tried)
+		}
+
+		// 若配置为 always 或该账号仍处于 1 小时 v3_hold 期，优先走 create_agent_task。
+		if h.isOnV3(acct.UID, time.Now()) {
+			v3 := h.attemptAgentV3(attemptCtx, r, acct, body, configName, peek.Stream, sw, w, v3RetryBeforeOutput)
+			recAttempts++
+			if v3.firstByteMs > 0 {
+				recFirstByteMs = v3.firstByteMs
+			}
+			if v3.handled {
+				finalizeV3(v3, true)
+				return
+			}
+			if v3.requestRefused {
+				writeV3RequestRefusal(v3)
+				return
+			}
+			if v3.canceled {
+				canceled = true
+				lastErr = v3.err
+				break
+			}
+			if !v3.skipped {
+				lastErr = v3.err
+				if v3.err != nil && upstream.IsTransportError(v3.err) {
+					noteFail("transport_error")
+					h.cfg.Pool.NoteTransportError(acct.UID, h.cfg.TransportCooldown, "agent-v3 出口故障: "+shortErr(v3.err))
+				} else if v3.status >= 400 {
+					kind := upstream.Classify(v3.status, string(v3.body))
+					switch kind {
+					case upstream.ErrPlanLimit:
+						noteFail("plan_limit")
+						h.cfg.Pool.Cooldown(acct.UID, pool.CoolPlan, h.cfg.PlanCooldown, "plan 权益不足")
+					case upstream.ErrSoftRate, upstream.ErrQuotaExhausted:
+						noteFail("rate_limited")
+						h.cfg.Pool.Cooldown(acct.UID, pool.CoolErr, h.cfg.SoftCooldown, fmt.Sprintf("agent-v3 限流 %d", v3.status))
+					case upstream.ErrSessionDead:
+						noteFail("session_dead")
+						h.cfg.Pool.Disable(acct.UID, "session dead")
+					case upstream.ErrServer:
+						noteFail("upstream_5xx")
+						h.cfg.Pool.NoteUpstreamOverload(acct.UID, h.cfg.SoftCooldown, fmt.Sprintf("agent-v3 %d", v3.status))
+					default:
+						h.cfg.Pool.NoteError(acct.UID, h.cfg.ErrThreshold, h.cfg.ErrCooldown)
+					}
+				} else if v3.soloErr != nil {
+					noteFail("rate_limited")
+					h.handleStreamError(acct.UID, v3.soloErr, "")
+				}
+				continue
+			}
+			// v3.skipped（如外链图片或上传失败）：保持 v3Hold 不变，仅本轮回落 llm_utils_chat。
+		}
+
 		upstreamStart := time.Now()
 		rc, status, respBody, terr, rl := h.cfg.Upstream.ChatStreamWithRateLimit(attemptCtx, acct, body)
 		recFirstByteMs = time.Since(upstreamStart).Milliseconds()
@@ -1334,6 +1487,28 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 				lastErr = &upstream.Error{Kind: kind, Status: status, Msg: string(respBody)}
 				continue
 			case upstream.ErrSoftRate, upstream.ErrQuotaExhausted:
+				// Trae CN 自 2026-12-21 起对 llm_utils_chat 返回端点级 4011/U002（常为 HTTP 403），
+				// 自动切同一账号的 agent-v3（create_agent_task）重试，成功后保持 1 小时优先路由。
+				if h.agentV3Enabled() && is4011Refusal(status, string(respBody)) {
+					log.Printf("chat_stream uid=%s: llm_utils_chat 4011/access_rejected (http %d)，尝试切换 agent-v3 (create_agent_task)", acct.UID, status)
+					v3 := h.attemptAgentV3(attemptCtx, r, acct, body, configName, peek.Stream, sw, w, v3RetryBeforeOutput)
+					if !v3.skipped {
+						recAttempts++
+					}
+					if v3.handled {
+						finalizeV3(v3, true)
+						return
+					}
+					if v3.requestRefused {
+						writeV3RequestRefusal(v3)
+						return
+					}
+					if v3.canceled {
+						canceled = true
+						lastErr = v3.err
+						break
+					}
+				}
 				// 限流：按上游告知的时长冷却（解析不出则兜底 1 分钟）。
 				// 冷却期间该账号**不可用**（不是软冷却）——用户要求「429 就是不可用」。
 				cooldown := time.Duration(rl.CooldownSec) * time.Second
@@ -1342,6 +1517,9 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 				}
 				noteFail("rate_limited")
 				reason := fmt.Sprintf("限流 %d（冷却 %s）", status, cooldown.Round(time.Second))
+				if is4011Refusal(status, string(respBody)) {
+					reason = fmt.Sprintf("端点拦截/4011 %d（冷却 %s）", status, cooldown.Round(time.Second))
+				}
 				log.Printf("chat_stream uid=%s: %s body=%s", acct.UID, reason,
 					truncateStr(strings.TrimSpace(string(respBody)), 200))
 				// 硬冷却（until）→ 该账号在恢复前不会被选中（含粘性）。
@@ -1411,7 +1589,6 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 			rc = idleW
 		}
 		if peek.Stream {
-			h.cfg.Pool.NoteSuccess(acct.UID)
 			// 流内业务错误（1005 plan/5xx 等）→ 冷却账号，错误信息注入 SSE。
 			// sw（互斥包装）同时被心跳 goroutine 使用，避免与 chunk 写交错。
 			var streamErrMsg string
@@ -1421,7 +1598,34 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 			// 为真时 handler **不得再写**终态，否则下游收到两帧错误 + 两个 [DONE]
 			// （2026-12-11 实测复现）。
 			var soloErr *upstream.SOLOStreamError
-			streamErr := upstream.StreamWithHooks(sw, rc, configName, func(se *upstream.SOLOStreamError) {
+			// 4011/4008 若在写出任何正文 chunk 前到达：
+			//   - 若为 4011 且启用了 agent-v3，优先抑制终态帧并在同账号上切 create_agent_task 重试；
+			//   - 否则若仍有健康账号与轮换预算，抑制终态帧并换号重试。
+			retryBeforeOutput := func(se *upstream.SOLOStreamError) bool {
+				switch se.Kind() {
+				case upstream.ErrSoftRate, upstream.ErrQuotaExhausted:
+				default:
+					return false
+				}
+				if se.Code == 4011 && h.agentV3Enabled() {
+					return true
+				}
+				if i+1 >= h.cfg.MaxRotate {
+					return false
+				}
+				if !rotateDeadline.IsZero() && time.Now().After(rotateDeadline) {
+					return false
+				}
+				return h.cfg.Pool.HasAvailable(tried)
+			}
+			var capturedStreamErr *upstream.SOLOStreamError
+			streamErr := upstream.StreamWithHooksRetry(sw, rc, configName, func(se *upstream.SOLOStreamError) {
+				capturedStreamErr = se
+				if se.Code == 4011 && h.agentV3Enabled() {
+					soloErr = se
+					streamErrMsg = fmt.Sprintf("code=%d %s", se.Code, se.Msg)
+					return
+				}
 				h.handleStreamError(acct.UID, se, rl.RetryAfterHeader)
 				soloErr = se
 				streamErrMsg = fmt.Sprintf("code=%d %s", se.Code, se.Msg)
@@ -1432,8 +1636,49 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 				if r, ok := delta["reasoning_content"].(string); ok {
 					recReasoning.WriteString(r)
 				}
-			})
+			}, retryBeforeOutput)
 			rc.Close()
+			var retryErr *upstream.SOLOStreamError
+			if streamErr != nil && errors.As(streamErr, &retryErr) && !retryErr.TerminalWritten {
+				if retryErr.Code == 4011 && h.agentV3Enabled() {
+					log.Printf("chat_stream uid=%s: 流内 4011（未输出正文），同账号尝试 agent-v3 (create_agent_task)", acct.UID)
+					v3 := h.attemptAgentV3(attemptCtx, r, acct, body, configName, true, sw, w, v3RetryBeforeOutput)
+					if !v3.skipped {
+						recAttempts++
+					}
+					if v3.handled {
+						finalizeV3(v3, true)
+						return
+					}
+					if v3.requestRefused {
+						writeV3RequestRefusal(v3)
+						return
+					}
+					if v3.canceled {
+						canceled = true
+						lastErr = v3.err
+						break
+					}
+					// agent-v3 未成功接管：补记原有 4011 硬冷却。
+					h.handleStreamError(acct.UID, capturedStreamErr, rl.RetryAfterHeader)
+				}
+				// 未写任何 chunk、也未写终态：丢弃本号残留的尝试级产出，换号续跑。
+				noteFail("rate_limited")
+				lastErr = retryErr
+				recContent.Reset()
+				recReasoning.Reset()
+				recUsage = nil
+				log.Printf("chat_stream uid=%s: 流内限流 %s（未输出正文），换号重试（attempt %d/%d）",
+					acct.UID, streamErrMsg, i+1, h.cfg.MaxRotate)
+				if cancelAttempt != nil {
+					cancelAttempt()
+				}
+				continue
+			}
+			// 若已输出过正文后才遇到 4011（未走 retryBeforeOutput），补记冷却。
+			if soloErr != nil && soloErr.TerminalWritten && soloErr.Code == 4011 && h.agentV3Enabled() {
+				h.handleStreamError(acct.UID, soloErr, rl.RetryAfterHeader)
+			}
 			// 流读取中断要落账并给终态（此前 err 被丢弃：上游冻结/断连会静默记成
 			// "ok" + 0 token——「空心流」假阳性，正是 2026-10-22 复盘的实证之一）。
 			canceledStream := false
@@ -1489,6 +1734,7 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 				}
 			} else {
 				recTerminalReason = "ok"
+				h.cfg.Pool.NoteSuccess(acct.UID)
 				record("ok", "")
 			}
 			h.noteModelOK(configName)
@@ -1519,6 +1765,27 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 					noteFail("plan_limit")
 					h.cfg.Pool.Cooldown(acct.UID, pool.CoolPlan, h.cfg.PlanCooldown, "plan 权益不足")
 				case upstream.ErrSoftRate, upstream.ErrQuotaExhausted:
+					// 非流式路径遇到 4011 时同样先同账号切 agent-v3 重试，成功后记住 1 小时。
+					if se.Code == 4011 && h.agentV3Enabled() {
+						log.Printf("chat uid=%s: 非流式 4011，同账号尝试 agent-v3 (create_agent_task)", acct.UID)
+						v3 := h.attemptAgentV3(attemptCtx, r, acct, body, configName, false, nil, w, nil)
+						if !v3.skipped {
+							recAttempts++
+						}
+						if v3.handled {
+							finalizeV3(v3, true)
+							return
+						}
+						if v3.requestRefused {
+							writeV3RequestRefusal(v3)
+							return
+						}
+						if v3.canceled {
+							canceled = true
+							lastErr = v3.err
+							break
+						}
+					}
 					// 非流式路径也会遇到 4011/4008（上游用 200 + event:error 回）。
 					noteFail("rate_limited")
 					rl := upstream.RateLimitForBizCode(se.Code, "", time.Now())

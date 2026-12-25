@@ -405,6 +405,7 @@
            onkeydown="if(event.key==='Enter')doAdminLogin()">
     <button class="btn primary" id="gateBtn" onclick="doAdminLogin()">登录</button>
     <div class="gerr" id="gateErr"></div>
+    <div class="muted" id="gateVersion" style="margin-top:8px;font-size:11px;opacity:.7"></div>
   </div>
 </div>
 
@@ -418,7 +419,7 @@
     <div class="brand">
       <div class="logo">T2</div>
       <div>
-        <h1>trae2api-web 控制台 <small>TRAE SOLO 通道网关</small></h1>
+        <h1>trae2api-web 控制台 <span class="badge b-dim mono" id="appVersion" style="display:none;font-weight:500"></span> <small>TRAE SOLO 通道网关</small></h1>
       </div>
     </div>
     <div class="toolbar">
@@ -2743,6 +2744,13 @@ async function adminLogout(){
 
 async function bootPanel(){
   try{ sessionInfo = await (await fetch('/admin/session', { cache: 'no-store' })).json(); }catch(e){}
+  if(sessionInfo.version){
+    const vt = 'v' + String(sessionInfo.version).replace(/^v/, '');
+    const av = document.getElementById('appVersion');
+    if(av){ av.textContent = vt; av.style.display = ''; }
+    const gv = document.getElementById('gateVersion');
+    if(gv){ gv.textContent = vt; }
+  }
   if(sessionInfo.auth_required && !sessionInfo.authenticated){ showLoginGate(); return; }
   hideLoginGate();
   if(sessionInfo.auth_required){

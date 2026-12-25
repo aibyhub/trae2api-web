@@ -36,6 +36,7 @@
 - **多 function 模型菜单与路由**（v1.7.8 起）：按 Trae 客户端真实 11 个 function 分组拉取并去重合并（加锁/需升级模型保留），`/v1/models` 30 秒内直接返回、过期同步刷新，后台每分钟刷新；聊天按模型所属 function 路由，不再统一写死 `solo_work_lite`。v1.7.10 起按上游字段动态过滤，仅保留用户可见官方聊天模型，`/v1/models` 与面板倍率表同源。
 - **内置登录页（可选）**：设 `TW2A_ADMIN_PASSWORD` 后，控制台先出登录页（会话 Cookie 7 天），`/admin/api/*` 读写全部要登录；Bearer API Key 通道保留给脚本。不设则保持原有行为。
 - **控制台 UI/UX 全面重构**（v1.7.11 起）：账号列表前置为核心视图，顶部提供 4 项全局 KPI 概览、待处理签到提醒条与搜索/状态筛选；行内高频操作与「更多 ▾」菜单分离，支持直接修改备注昵称与点击复制 UID；顶部 API Key 抽屉按需折叠，全局改用非阻塞 Toast 通知与二次确认弹窗；额度卡片新增可用比例进度条与排序筛选；使用分析修复 SVG 图例裁切、排行榜扩为全宽展示、「使用明细」默认展示全部并保留翻页折叠状态、支持 Tab 化调用详情与一键复制。
+- **agent-v3 自动回退通道**（v1.8.0 起）：针对 Trae CN 对旧端点 `llm_utils_chat` 的端点级 `4011` / `access_rejected [U002]` 拦截（`magpie-community/plugins#2836`），默认开启 `TW2A_AGENT_V3=auto`：遇到 `4011`（HTTP 403/429/200 SSE）不立即冷却账号，自动加密切换至官方 `POST /api/agent/v3/create_agent_task`（支持流式/非流式、MCP 工具解包、多步 usage 合并、三步图片上传与 1 小时缓存），成功后为该账号记住 1 小时优先路由；新登录设备指纹对齐 15 位数字 `device_id` + 64 位 hex `machine_id`；控制台标题旁与登录页底部同步显示版本号（构建参数 `-ldflags` 注入，`/admin/session` 与 `/status` 返回）。
 - **自动签到看板**：面板首页顶部实时展示今日进度、待处理警报与一键补签，点击「签到日志」弹窗可查看近 7 天日报与逐条明细（区分自动/手动）；可配 webhook 在失败时推送（企业微信/钉钉/飞书）。
 - **日志保留与清理**：`usage.jsonl` / `checkin.jsonl` 默认只保留 90 天（可配），启动与每天自动裁剪；面板「使用记录 → 数据维护」可查看大小/条数/时间范围并手动清理（30 天 / 90 天 / 180 天 / 清空）。
 - **每账号独立出口代理池**：集中管理若干代理（`http/https/socks5/socks5h`），账号在面板从池中选择出口；新账号自动均衡分配，重新导入/重登保留原有出口。内置「检测出口 IP / 延迟」与启动自检，出口故障只临时隔离、不惩罚账号。
@@ -412,6 +413,7 @@ curl -X POST http://127.0.0.1:7864/v1/chat/completions \
 | `TW2A_ERR_COOLDOWN` | `300` | 错误冷却时长（秒） |
 | `TW2A_EXCHANGE_V3` | (空) | ExchangeToken v3 开关（`1`/`true` 开启）：走 `/trae/api/v3/oauth/ExchangeToken` + 设备证明（EC P-256 签名，密钥落盘 `data/device-key.json`）。旧端点当前仍工作，默认关；开启后如设备密钥缺失自动回退旧端点 |
 | `TW2A_TLS_FINGERPRINT` | `1` | 出站 TLS 指纹复刻开关；`0`/`false` 关闭回退 Go 标准栈（诊断用） |
+| `TW2A_AGENT_V3` | `auto` | `create_agent_task` 通道策略：`auto`（遇 4011/U002 自动切并记 1 小时）/ `always` / `off` |
 | `TW2A_PROXY_URL` | (空) | 全局兜底代理（账号 `proxyUrl` 优先）；支持 http/https/socks5(h) |
 
 ## 常见问题排查

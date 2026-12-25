@@ -333,23 +333,32 @@ func sortInts(a []int) {
 // Stream 流式转换：SOLO SSE → OpenAI SSE chunk，每 chunk flush，保证至少一个 [DONE]。
 // 调用方必须先设置过 status 200；本函数自设 SSE headers。
 func Stream(w http.ResponseWriter, r io.Reader) error {
-	return streamOpts(w, r, "", nil, nil, nil)
+	return streamOpts(w, r, "", nil, nil, nil, nil)
 }
 
 // StreamWithError 同 Stream，额外在遇到上游 event:error 时回调 onErr（非 nil），
 // 供调用方冷却账号/记录日志；错误信息同时注入 SSE 事件流。
 func StreamWithError(w http.ResponseWriter, r io.Reader, onErr func(*SOLOStreamError)) error {
-	return streamOpts(w, r, "", onErr, nil, nil)
+	return streamOpts(w, r, "", onErr, nil, nil, nil)
 }
 
 // StreamWithHooks 全量钩子版本：onErr（流内业务错误）、onUsage（token_usage
 // 事件）、onDelta（output 正文增量）——供调用明细存档正文与 tokens。
 func StreamWithHooks(w http.ResponseWriter, r io.Reader, model string, onErr func(*SOLOStreamError), onUsage func(map[string]any), onDelta func(map[string]any)) error {
-	return streamOpts(w, r, model, onErr, onUsage, onDelta)
+	return streamOpts(w, r, model, onErr, onUsage, onDelta, nil)
+}
+
+// StreamWithHooksRetry 同 StreamWithHooks；额外提供 retryBeforeOutput：
+// 当上游 event:error 到达且尚未向 w 写出任何 chunk 时，若 retryBeforeOutput(se)
+// 返回 true，则不写终态帧、直接返回 se（TerminalWritten=false），供调用方换号重试；
+// 否则与 StreamWithHooks 一样写终态帧并返回 nil。一旦已经写出过 chunk（如 output），
+// 不再调用 retryBeforeOutput，保持原有终态行为。
+func StreamWithHooksRetry(w http.ResponseWriter, r io.Reader, model string, onErr func(*SOLOStreamError), onUsage func(map[string]any), onDelta func(map[string]any), retryBeforeOutput func(*SOLOStreamError) bool) error {
+	return streamOpts(w, r, model, onErr, onUsage, onDelta, retryBeforeOutput)
 }
 
 // streamOpts Stream 的可选参数版本。
-func streamOpts(w http.ResponseWriter, r io.Reader, model string, onErr func(*SOLOStreamError), onUsage func(map[string]any), onDelta func(map[string]any)) error {
+func streamOpts(w http.ResponseWriter, r io.Reader, model string, onErr func(*SOLOStreamError), onUsage func(map[string]any), onDelta func(map[string]any), retryBeforeOutput func(*SOLOStreamError) bool) error {
 	h := w.Header()
 	h.Set("Content-Type", "text/event-stream")
 	h.Set("Cache-Control", "no-cache")
@@ -360,8 +369,10 @@ func streamOpts(w http.ResponseWriter, r io.Reader, model string, onErr func(*SO
 	br := bufio.NewReaderSize(r, 64*1024)
 	id := fmt.Sprintf("chatcmpl-%d", time.Now().UnixNano())
 	var pendingUsage map[string]any
+	var wroteOutput bool
 	st := &sseState{}
 	writeChunk := func(delta map[string]any, finish string) error {
+		wroteOutput = true
 		chunk := map[string]any{
 			"id":      id,
 			"object":  "chat.completion.chunk",
@@ -466,6 +477,9 @@ func streamOpts(w http.ResponseWriter, r io.Reader, model string, onErr func(*SO
 				se := &SOLOStreamError{Code: ev.ErrorCode, Msg: ev.ErrorMessage}
 				if onErr != nil {
 					onErr(se)
+				}
+				if !wroteOutput && retryBeforeOutput != nil && retryBeforeOutput(se) {
+					return se
 				}
 				msg := fmt.Sprintf("solo error code=%d msg=%s", ev.ErrorCode, ev.ErrorMessage)
 				// 终态帧格式与 handler 层完全一致（方案 B）：

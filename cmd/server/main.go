@@ -102,6 +102,7 @@ func main() {
 		DataDir:              filepath.Dir(cfg.StateFile),
 		Prompt:               server.PromptConfig{Mode: cfg.Prompt.Mode, File: cfg.Prompt.File},
 		SanitizeFingerprints: cfg.SanitizeFingerprints,
+		AgentV3Mode:          cfg.AgentV3Mode,
 		PlanCooldown:         cfg.PlanCreditDur,
 		SoftCooldown:         cfg.SoftRateDur,
 		ErrThreshold:         cfg.Cooldown.ErrThresh,

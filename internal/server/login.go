@@ -91,7 +91,7 @@ func (h *Handler) adminLoginStart(w http.ResponseWriter, r *http.Request) {
 		callbackURL = "http://127.0.0.1:" + req.CallbackPort + "/authorize"
 	}
 
-	machineID, err := randomHex(16) // hex32
+	machineID, err := randomHex(32) // hex64（对齐 Trae CN 客户端 0.2.71+ 形态）
 	if err != nil {
 		writeOpenAIError(w, http.StatusInternalServerError, "rand_failed", err.Error())
 		return

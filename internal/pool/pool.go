@@ -320,6 +320,14 @@ func (p *Pool) PickSticky(key string, tried map[string]bool) *auth.Auth {
 	return best
 }
 
+// HasAvailable 报告除 tried 之外是否还有可用账号（与 PickSticky 使用同一套
+// 健康/冷却/软冷却兜底规则，但不改动粘性绑定）。
+func (p *Pool) HasAvailable(tried map[string]bool) bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.pickLocked(tried, time.Now()) != nil
+}
+
 // pickLocked 选号核心（调用方持锁）。
 //
 // 两轮选择（2026-12-11）：

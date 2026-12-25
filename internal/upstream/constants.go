@@ -8,8 +8,14 @@ const (
 	ConsoleHost    = "https://www.trae.cn"
 	ClientID       = "en1oxy7wnw8j9n" // SOLO stable
 	AppID          = "6eefa01c-1036-4c7e-9ca5-d891f63bfcd8"
-	IdeVersion     = "0.1.64" // 真机 aha manifest appVersion（UA/X-Ide-Version/登录页对齐真机）
+	IdeVersion     = "0.1.64" // 旧 aha manifest appVersion（UG/OAuth 等旧通道仍沿用）
 	IdeVersionCode = "20260811"
+	// SoloAppVersion / SoloVersionCode 当前 Trae CN 3.4.38 harness 原生的 SOLO
+	// 版本头默认值：x-app-version / x-ide-version 取 ICUBE_APP_VERSION(=3.4.38)；
+	// x-ide-version-code / x-app-version-code 未提供 client_info 覆盖时默认
+	// 0x1352904，即 20261124。
+	SoloAppVersion  = "3.4.38"
+	SoloVersionCode = "20261124"
 	// TronBuildVersion 真机 manifest.json buildVersion（登录页 plugin_version 取
 	// tronBuildVersion，见真机 out/main.js buildLoginUrl：plugin_version=${this.a.tronBuildVersion}）。
 	// 2026-10 客户端 1.107.1 实测值；此前网关用旧值 2.3.62834 与真机指纹不符。

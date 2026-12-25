@@ -42,6 +42,12 @@ type Config struct {
 	// SanitizeFingerprints 出站请求体黑名单指纹清洗（默认 true；env TW2A_SANITIZE_FINGERPRINTS=false 关闭）。
 	SanitizeFingerprints bool `json:"sanitize_fingerprints"`
 
+	// AgentV3Mode agent-v3（create_agent_task）通道策略（env TW2A_AGENT_V3）：
+	//   "auto"（默认）：优先走 llm_utils_chat，遇 4011/U002 自动切到 create_agent_task 并记住 1 小时；
+	//   "always"：所有请求直接走 create_agent_task；
+	//   "off"：禁用 create_agent_task（保持旧行为）。
+	AgentV3Mode string `json:"agent_v3_mode"`
+
 	Cooldown struct {
 		PlanCredit  string `json:"plan_credit"`   // "12h"
 		SoftRate    string `json:"soft_rate"`     // "60s"
@@ -125,6 +131,7 @@ func Default() *Config {
 	// demote/replace 保留为可选模式（简单工具类调用方可用）。
 	c.Prompt.Mode = "auto"
 	c.SanitizeFingerprints = true
+	c.AgentV3Mode = "auto"
 	c.Upstream.TimeoutSeconds = 300
 	c.LogRetentionDays = 90
 	c.CallRetentionMB = 1536
@@ -234,6 +241,9 @@ func applyEnv(c *Config) {
 	}
 	if v := os.Getenv("TW2A_SANITIZE_FINGERPRINTS"); v != "" {
 		c.SanitizeFingerprints = v != "false" && v != "0" && v != "off"
+	}
+	if v := os.Getenv("TW2A_AGENT_V3"); v != "" {
+		c.AgentV3Mode = strings.ToLower(strings.TrimSpace(v))
 	}
 	if v := os.Getenv("TW2A_LOG_RETENTION_DAYS"); v != "" {
 		if n, err := strconv.Atoi(v); err == nil {

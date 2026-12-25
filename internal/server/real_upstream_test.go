@@ -245,7 +245,7 @@ func TestRealUpstreamBizRateLimitHardCooldownsAccount(t *testing.T) {
 	p := pool.New("")
 	p.Add(&auth.Auth{UID: "u1", AccessToken: "at1", ExpiresAt: 9999999999})
 	p.SetCredits("u1", 100)
-	h := NewHandler(Config{Pool: p, Upstream: up})
+	h := NewHandler(Config{Pool: p, Upstream: up, AgentV3Mode: "off"})
 	req := httptest.NewRequest("POST", "/v1/chat/completions",
 		strings.NewReader(`{"model":"glm-5.2","stream":true,"messages":[{"role":"user","content":"hi"}]}`))
 	rec := httptest.NewRecorder()
@@ -264,5 +264,59 @@ func TestRealUpstreamBizRateLimitHardCooldownsAccount(t *testing.T) {
 	// 粘性也不该再选中它
 	if p.PickSticky("conv-4011", nil) != nil {
 		t.Fatal("硬冷却账号不得被粘性选中")
+	}
+}
+
+// 流内 4011 若在写出任何正文 chunk 前到达且有健康备号：换号重试，
+// 客户端只看到成功流（无错误终态帧、只有一个 [DONE]）。
+func TestRealUpstreamPreOutputRateLimitFailsOver(t *testing.T) {
+	var seen []string
+	up := realUpstream(t, func(w http.ResponseWriter, r *http.Request, n int) {
+		seen = append(seen, r.Header.Get("X-Uid"))
+		w.Header().Set("Content-Type", "text/event-stream")
+		w.WriteHeader(200)
+		if n == 1 {
+			fmt.Fprint(w, "event:error\ndata:{\"code\":4011,\"message\":\"rate limited\"}\n\n")
+		} else {
+			fmt.Fprint(w, soloChunk)
+			fmt.Fprint(w, "event:done\ndata:{\"finish_reason\":\"stop\"}\n\n")
+		}
+		w.(http.Flusher).Flush()
+	})
+	p := testPoolWith(
+		&auth.Auth{UID: "u1", AccessToken: "at1", ExpiresAt: 9999999999},
+		&auth.Auth{UID: "u2", AccessToken: "at2", ExpiresAt: 9999999999},
+	)
+	h := NewHandler(Config{Pool: p, Upstream: up, AgentV3Mode: "off"})
+	h.usage = NewUsageStore("")
+	req := httptest.NewRequest("POST", "/v1/chat/completions",
+		strings.NewReader(`{"model":"glm-5.2","stream":true,"messages":[{"role":"user","content":"hi"}]}`))
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+
+	body := rec.Body.String()
+	if !strings.Contains(body, `"content":"hi"`) {
+		t.Fatalf("换号后客户端应收到正文，body=%s", body)
+	}
+	if strings.Contains(body, "上游错误") || strings.Contains(body, "solo error code=4011") {
+		t.Fatalf("被抑制的首次 4011 不应泄漏给客户端，body=%s", body)
+	}
+	if n := strings.Count(body, "data: [DONE]"); n != 1 {
+		t.Fatalf("want exactly one [DONE], got %d: %s", n, body)
+	}
+	if len(seen) != 2 || seen[0] == seen[1] {
+		t.Fatalf("应换到另一个账号重试，seen=%v", seen)
+	}
+	st1, _ := p.Status(seen[0])
+	if !st1.Cooling {
+		t.Fatalf("首次 4011 账号应被硬冷却，状态=%+v", st1)
+	}
+	st2, _ := p.Status(seen[1])
+	if st2.Cooling {
+		t.Fatalf("成功账号不应被冷却，状态=%+v", st2)
+	}
+	rows := h.usage.Since(0)
+	if len(rows) != 1 || rows[0].Status != "ok" || rows[0].Attempts != 2 {
+		t.Fatalf("应只落 1 行成功 usage 且 attempts=2，rows=%+v", rows)
 	}
 }
