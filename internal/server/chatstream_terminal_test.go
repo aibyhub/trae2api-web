@@ -58,9 +58,9 @@ func TestChatStreamEarlySSEAndTerminalError(t *testing.T) {
 			t.Errorf("terminal frame must be a JSON object, got bare string %q (breaks new-api unmarshal)", payload)
 		}
 	}
-	// 回归锁：不得再发 event: error 行（下游扫描器丢弃非 data: 前缀行）。
-	if strings.Contains(body, "event: error") {
-		t.Errorf("must not emit event: error line: %q", body)
+	// 标准 SSE 错误终态：必须带 event: error 行 + error JSON 对象。
+	if !strings.Contains(body, "event: error\n") {
+		t.Errorf("want standard event: error line: %q", body)
 	}
 }
 

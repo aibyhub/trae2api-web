@@ -115,28 +115,15 @@ func terminalErrorCode(reason string) string {
 	}
 }
 
-// writeSSETerminalError SSE 头已提交后的终态报错。
+// writeSSETerminalError SSE 头已提交后的标准错误终态：
 //
-// 协议约束（2026-12-11 对齐 new-api rc.49/rc.52 实测）：
-// 下游 new-api 的流扫描器对每一行 data: 帧都无条件 json.Unmarshal 到
-// dto.ChatCompletionsStreamResponse（该结构体只有 id/object/created/model/
-// system_fingerprint/choices/usage 六个字段，**没有 error 字段**）。于是：
-//   - data: "错误字符串"  → 反序列化目标是 struct 而实参是 string
-//     → `json: cannot unmarshal string into Go value of type
-//     dto.ChatCompletionsStreamResponse`（真实原因被二次错误掩盖）；
-//   - data: {"error":{...}} → 能解析，但 new-api **不认它是错误**（只看 choices），
-//     收到 [DONE] 就记为正常结束 → 客户端看到「空回复成功」+ 可能误计费。
+//	event: error
+//	data: {"error":{"message":"...","type":"api_error","code":"..."}}
 //
-// 所以终态发三帧（方案 B）：
+//	data: [DONE]
 //
-//	帧1：标准 chat.completion.chunk（错误文本放 delta.content、finish_reason=stop）
-//	     → new-api 正常解析 + 客户端必定看见错误；
-//	帧2：OpenAI error 对象（code 反映真实原因）；
-//	末帧：data: [DONE]
-//
-// 单次 Write 保证与心跳不交错。
-//
-// code 由调用方按**真实原因**显式传入，不从 msg 推断（见 terminalErrorCode）。
+// 不再把错误文本伪装成带 finish_reason:"stop" 的普通助手 chunk；
+// 单次 Write 保证与心跳不交错，code 由调用方按真实原因显式传入。
 func writeSSETerminalError(w io.Writer, msg, model, code string) {
 	_ = upstream.WriteSSETerminal(w, nil, msg, model, code)
 }

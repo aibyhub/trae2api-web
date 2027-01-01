@@ -165,21 +165,21 @@ func TestTerminalIncludesClientVisibleErrorChunk(t *testing.T) {
 		if err := json.Unmarshal([]byte(f), &v); err != nil {
 			continue
 		}
-		if len(v.Choices) == 0 {
-			continue
+		if len(v.Choices) > 0 {
+			t.Fatalf("standard SSE error must not emit fake choices chunk; body=%s", body)
 		}
-		c := v.Choices[0]
-		if c.FinishReason != nil && *c.FinishReason != "" {
-			if txt, _ := c.Delta["content"].(string); txt != "" {
-				found = true
-				if !strings.Contains(txt, "上游错误") {
-					t.Errorf("error chunk should carry an error marker, got %q", txt)
-				}
-			}
+		var errEnv struct {
+			Error struct {
+				Message string `json:"message"`
+				Code    string `json:"code"`
+			} `json:"error"`
+		}
+		if err := json.Unmarshal([]byte(f), &errEnv); err == nil && errEnv.Error.Message != "" {
+			found = true
 		}
 	}
-	if !found {
-		t.Fatalf("terminal must include a client-visible chunk with error text; body=%s", body)
+	if !found || !strings.Contains(body, "event: error\n") {
+		t.Fatalf("terminal must emit standard SSE event: error with error payload; body=%s", body)
 	}
 }
 

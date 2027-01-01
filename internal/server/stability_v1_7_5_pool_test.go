@@ -88,9 +88,9 @@ func TestTerminalFrameIsJSONObjectOnly(t *testing.T) {
 	if !found {
 		t.Fatalf("want an error object frame, got %v", dataFrames)
 	}
-	// 不得再发 event: error 行（new-api 扫描器丢弃非 data: 前缀的行）。
-	if strings.Contains(body, "event: error") {
-		t.Fatalf("must not emit 'event: error' line: %q", body)
+	// 标准 SSE 错误终态：必须发 event: error 行。
+	if !strings.Contains(body, "event: error\n") {
+		t.Fatalf("want standard 'event: error' line: %q", body)
 	}
 }
 

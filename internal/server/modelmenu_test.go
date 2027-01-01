@@ -529,14 +529,11 @@ func TestHangGuardNotesOnTransportError(t *testing.T) {
 	if rec.Code != 200 {
 		t.Fatalf("SSE header already committed, code=%d", rec.Code)
 	}
-	// 终态必须是**可识别的错误帧**。
-	// 2026-12-11：不再断言特定文案——终态前缀已按真实原因变化
-	// （header_timeout/transport_error 时账号并未 cooling/disabled，
-	//  旧的「all accounts unavailable」说法会误导排障）。
-	// 这里只断言「有一个 error 对象帧 + 客户端可见的错误文本」。
-	if !strings.Contains(rec.Body.String(), `"error"`) ||
-		!strings.Contains(rec.Body.String(), "[上游错误]") {
-		t.Fatalf("want in-stream terminal error frame: %s", rec.Body)
+	// 终态必须是标准 SSE error 事件帧（不再伪装成普通文本）。
+	if !strings.Contains(rec.Body.String(), "event: error\n") ||
+		!strings.Contains(rec.Body.String(), `"error"`) ||
+		strings.Contains(rec.Body.String(), "[上游错误]") {
+		t.Fatalf("want standard SSE error frame without fake text chunk: %s", rec.Body)
 	}
 	h.hangMu.Lock()
 	hits := len(h.hangHits["glm-5.2"])
