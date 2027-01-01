@@ -257,8 +257,15 @@ func TestBuildV3BodyMCPMapAndRules(t *testing.T) {
 	if _, has := mcpNames["client"]; !has {
 		t.Fatalf("mcp_tool_name missing client key: %+v", mcpNames)
 	}
-	rules := m["raw_rules"].([]any)
-	if len(rules) != 1 {
-		t.Fatalf("want 1 raw_rule, got %d", len(rules))
+	avail, ok := m["available_tool_list"].([]any)
+	if !ok || len(avail) < 16 {
+		t.Fatalf("available_tool_list must have >= 16 entries, got %d (%+v)", len(avail), m["available_tool_list"])
+	}
+	if q, _ := m["query"].(string); !strings.Contains(q, "be brief") {
+		t.Fatalf("system prompt should be prepended in query: %q", q)
+	}
+	rules, ok := m["raw_rules"].([]any)
+	if !ok || len(rules) != 0 {
+		t.Fatalf("want empty raw_rules, got %+v", m["raw_rules"])
 	}
 }

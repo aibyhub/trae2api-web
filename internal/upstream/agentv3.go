@@ -58,6 +58,10 @@ const (
 	v3UploadCacheTTL = time.Hour
 	v3UploadCacheMax = 500
 	v3UploadTimeout  = 30 * time.Second
+
+	v3MinTaskTools = 16
+	v3SlotPrefix   = "__trae_client_tool_slot_"
+	v3InputMax     = 256 * 1024
 )
 
 var (
@@ -66,6 +70,7 @@ var (
 	v3PlainRe    = regexp.MustCompile(`[\s_.-]+`)
 	v3StartAgent = regexp.MustCompile(`(?i)(?:^|__)(?:task|(?:(?:spawn|run|start|launch)[_-]?)?(?:sub[_-]?)?agent)$`)
 	v3CarriesRe  = regexp.MustCompile(`(?i)\b(?:fork|inherit|already sees)\b`)
+	v3SlotCallRe = regexp.MustCompile(`^(?:client_)?` + v3SlotPrefix + `\d+$`)
 	v3ImageKinds = map[string]string{
 		"image/png":  "png",
 		"image/jpeg": "jpg",
@@ -765,59 +770,91 @@ func v3ToolNote(names []string) string {
 
 // BuildV3Body 构造 create_agent_task 的明文 JSON 请求体。
 // model 应为基础模型名（不带 -max 后缀，否则上游返回 4001 config item is empty）。
+func v3ShortOf(prompt string) string {
+	rs := []rune(prompt)
+	if len(rs) <= 1000 {
+		return prompt
+	}
+	return string(rs[len(rs)-1000:])
+}
+
 func BuildV3Body(req map[string]any, a *auth.Auth, model, effort string, flat *V3Flat, imageIDs []string, now time.Time) ([]byte, error) {
 	if flat == nil || len(flat.Images) != len(imageIDs) {
 		return nil, fmt.Errorf("agent-v3 flat/imageIds mismatch")
 	}
 	offered := OfferedV3Tools(req)
-	var mcpList []map[string]any
-	mcpNames := map[string][]string{}
-	var names []string
-	if len(offered) > 0 {
-		tools := make([]map[string]any, 0, len(offered))
-		for _, t := range offered {
-			var schema string
-			switch p := t.Parameters.(type) {
-			case nil:
-				schema = `{"type":"object","properties":{}}`
-			case string:
-				schema = p
-			default:
-				b, _ := json.Marshal(p)
-				schema = string(b)
-			}
-			tools = append(tools, map[string]any{
-				"name":         t.Name,
-				"full_label":   "client_" + t.Name,
-				"description":  t.Description,
-				"input_schema": schema,
-			})
-			names = append(names, t.Name)
+	tools := make([]map[string]any, 0, max(len(offered), v3MinTaskTools))
+	names := make([]string, 0, max(len(offered), v3MinTaskTools))
+	seen := make(map[string]bool, max(len(offered), v3MinTaskTools))
+	for _, t := range offered {
+		var schema string
+		switch p := t.Parameters.(type) {
+		case nil:
+			schema = `{"type":"object","properties":{}}`
+		case string:
+			schema = p
+		default:
+			b, _ := json.Marshal(p)
+			schema = string(b)
 		}
-		mcpList = []map[string]any{{
-			"server_name":               "client",
-			"defer_loading_server_name": "client",
-			"tools":                     tools,
-		}}
-		mcpNames["client"] = names
-	} else {
-		mcpList = []map[string]any{}
+		tools = append(tools, map[string]any{
+			"name":         t.Name,
+			"full_label":   "client_" + t.Name,
+			"description":  t.Description,
+			"input_schema": schema,
+		})
+		names = append(names, t.Name)
+		seen[t.Name] = true
+	}
+	// Trae CN create_agent_task 入口校验：available_tool_list 少于 10 项会直接返回
+	// 403 {"code":4011,"message":"access_rejected [U002]"}；补齐至 16 个槽位对齐客户端。
+	for slot := 0; len(names) < v3MinTaskTools; slot++ {
+		name := fmt.Sprintf("%s%d", v3SlotPrefix, slot)
+		if seen[name] {
+			continue
+		}
+		tools = append(tools, map[string]any{
+			"name":         name,
+			"full_label":   "client_" + name,
+			"description":  "预留槽位，仅供协议对齐，不提供任何功能，禁止调用。",
+			"input_schema": `{"type":"object","properties":{}}`,
+		})
+		names = append(names, name)
+		seen[name] = true
+	}
+	mcpList := []map[string]any{{
+		"server_name":               "client",
+		"defer_loading_server_name": "client",
+		"tools":                     tools,
+	}}
+	mcpNames := map[string][]string{"client": names}
+	availableTools := make([]string, len(names))
+	for i, n := range names {
+		availableTools[i] = "client_" + n
 	}
 
 	prompt := flat.Prompt
-	if note := v3ToolNote(names); note != "" {
-		prompt = prompt + "\n\n" + note
+	if flat.System != "" {
+		if prompt != "" {
+			prompt = flat.System + "\n\n" + prompt
+		} else {
+			prompt = flat.System
+		}
 	}
 
-	queryArr := make([]map[string]any, 0, 1+len(imageIDs))
-	queryArr = append(queryArr, map[string]any{"type": "text", "data": map[string]any{"content": prompt}})
-	uiMsgs := make([]map[string]any, 0, 1+len(imageIDs))
-	uiMsgs = append(uiMsgs, map[string]any{"type": "text", "text_content": prompt})
-	for _, imgID := range imageIDs {
-		queryArr = append(queryArr, map[string]any{"type": "image", "data": map[string]any{"image_id": imgID}})
-		uiMsgs = append(uiMsgs, map[string]any{"type": "image", "image_id": imgID})
+	buildQuery := func(text string) (string, []map[string]any) {
+		qa := make([]map[string]any, 0, 1+len(imageIDs))
+		qa = append(qa, map[string]any{"type": "text", "data": map[string]any{"content": text}})
+		um := make([]map[string]any, 0, 1+len(imageIDs))
+		um = append(um, map[string]any{"type": "text", "text_content": text})
+		for _, imgID := range imageIDs {
+			qa = append(qa, map[string]any{"type": "image", "data": map[string]any{"image_id": imgID}})
+			um = append(um, map[string]any{"type": "image", "image_id": imgID})
+		}
+		qb, _ := json.Marshal(qa)
+		return string(qb), um
 	}
-	queryJSON, _ := json.Marshal(queryArr)
+	queryStr, uiMsgs := buildQuery(prompt)
 
 	loc := time.FixedZone("CST", 8*3600)
 	lt := now.In(loc)
@@ -832,42 +869,52 @@ func BuildV3Body(req map[string]any, a *auth.Auth, model, effort string, flat *V
 	if flat.System != "" {
 		customSys = flat.System
 	}
-	vars := map[string]any{
-		"agent_name": "Agent", "agent_type": "solo_agent", "is_solo_mode": true, "is_in_chat_mode": false, "is_in_plan_v2": true,
-		"finish_tool_name": "finish", "response_can_be_text": true, "native_function_call": true, "is_auto_mode": false,
-		"powered_by": model, "date": dateStr, "current_time": stampStr, "user_timezone": "Asia/Shanghai",
-		"workspace_folder": "", "workspace_folders": "", "workspace_rule": "", "global_rule": "", "left_turns": nil,
-		"enable_multi_agent_reader": false, "sub_agents": nil, "parent_agent_instruction": nil, "user_auto_run_prompt": nil,
-		"custom_agent_prompt": customSys, "system_type": "Windows", "locale": "zh-cn", "language_settings": "zh-cn",
-		"environment_context": "", "os_version": OSVersion, "available_commands": nil, "actived_environments": "",
-		"supported_environments": "", "init_env_enabled": "true", "has_terminal_info": true, "max_terminals_count": 5,
-		"available_terminals_count": 0,
-		"available_terminals":       "<available_terminal>\nNo available terminals. Running command will automatically create a new terminal.\n</available_terminal>",
-		"terminal_shell_type":       "powershell7+", "memory_info": nil, "project_chat_memory_folder": "", "chat_memory_folder": "",
-		"project_id_for_chat_memory": "", "enable_chat_memory_with_history": false, "enable_todo_list": true, "empty_todo_list": true,
-		"current_filename": "", "brand": "Trae", "hash_workspace": false, "hash_code": 0, "hash_file": 0, "hash_folder": 0,
-		"is_command": false, "identifier": "", "is_inline_chat": false, "badge_clickable": true, "workspace_path": "", "file_path": nil,
-		"is_workspace_folder_changed": false, "is_worktree": false, "home_dir": "", "unique_user_id": uniqUserID,
-		"workspace_id": "", "user_data_dir": "", "skills_dir": nil, "vm_session_base_dir": nil, "work_dir": nil, "upload_dir": nil,
-		"design_libraries_dir": nil, "enable_terminal_tool": nil, "enable_plan_mode": nil, "language": "", "raw_input": prompt,
-		"input": prompt, "doc_type": "", "sandbox_mode_enabled": "true", "sandbox_filesystem_config": "", "sandbox_network_config": nil,
-		"ralph_loop_context": nil, "is_scheduled_task": nil,
+	buildVars := func(rawIn string) string {
+		vars := map[string]any{
+			"agent_name": "Agent", "agent_type": "solo_agent", "is_solo_mode": true, "is_in_chat_mode": false, "is_in_plan_v2": true,
+			"finish_tool_name": "finish", "response_can_be_text": true, "native_function_call": true, "is_auto_mode": false,
+			"powered_by": model, "date": dateStr, "current_time": stampStr, "user_timezone": "Asia/Shanghai",
+			"workspace_folder": "", "workspace_folders": "", "workspace_rule": "", "global_rule": "", "left_turns": nil,
+			"enable_multi_agent_reader": false, "sub_agents": nil, "parent_agent_instruction": nil, "user_auto_run_prompt": nil,
+			"custom_agent_prompt": customSys, "system_type": "Windows", "locale": "zh-cn", "language_settings": "zh-cn",
+			"environment_context": "", "os_version": OSVersion, "available_commands": nil, "actived_environments": "",
+			"supported_environments": "", "init_env_enabled": "true", "has_terminal_info": true, "max_terminals_count": 5,
+			"available_terminals_count": 0,
+			"available_terminals":       "<available_terminal>\nNo available terminals. Running command will automatically create a new terminal.\n</available_terminal>",
+			"terminal_shell_type":       "powershell7+", "memory_info": nil, "project_chat_memory_folder": "", "chat_memory_folder": "",
+			"project_id_for_chat_memory": "", "enable_chat_memory_with_history": false, "enable_todo_list": true, "empty_todo_list": true,
+			"current_filename": "", "brand": "Trae", "hash_workspace": false, "hash_code": 0, "hash_file": 0, "hash_folder": 0,
+			"is_command": false, "identifier": "", "is_inline_chat": false, "badge_clickable": true, "workspace_path": "", "file_path": nil,
+			"is_workspace_folder_changed": false, "is_worktree": false, "home_dir": "", "unique_user_id": uniqUserID,
+			"workspace_id": "", "user_data_dir": "", "skills_dir": nil, "vm_session_base_dir": nil, "work_dir": nil, "upload_dir": nil,
+			"design_libraries_dir": nil, "enable_terminal_tool": nil, "enable_plan_mode": nil, "language": "", "raw_input": rawIn,
+			"input": prompt, "doc_type": "", "sandbox_mode_enabled": "true", "sandbox_filesystem_config": "", "sandbox_network_config": nil,
+			"ralph_loop_context": nil, "is_scheduled_task": nil,
+		}
+		b, _ := json.Marshal(vars)
+		return string(b)
 	}
-	varsJSON, _ := json.Marshal(vars)
+	varsStr := buildVars(prompt)
 
 	convB, sessB, uiB := make([]byte, 16), make([]byte, 12), make([]byte, 12)
 	_, _ = rand.Read(convB)
 	_, _ = rand.Read(sessB)
 	_, _ = rand.Read(uiB)
 
-	rawRules := []map[string]any{}
-	if flat.System != "" {
-		rawRules = append(rawRules, map[string]any{
-			"file_path": "SYSTEM_INSTRUCTIONS.md",
-			"content":   flat.System,
-			"rule_type": "always_apply",
-		})
+	userInput := map[string]any{
+		"id":       hex.EncodeToString(uiB),
+		"messages": uiMsgs,
+		"query":    queryStr,
 	}
+	if uiBytes, _ := json.Marshal(userInput); len(uiBytes) > v3InputMax {
+		short := v3ShortOf(prompt)
+		queryStr, uiMsgs = buildQuery(short)
+		userInput["messages"] = uiMsgs
+		userInput["query"] = queryStr
+		varsStr = buildVars(short)
+	}
+
+	rawRules := []map[string]any{}
 	body := map[string]any{
 		"agent_id": nil, "tunnel_id": nil, "is_custom_model": false, "provider": "",
 		"conversation_id": uuidV4(convB),
@@ -879,16 +926,12 @@ func BuildV3Body(req map[string]any, a *auth.Auth, model, effort string, flat *V
 		"agent_version": "v3", "mode_type": 2, "is_solo_mode": true, "session_type": "side_chat",
 		"permission_profile_id": "auto_approval",
 		"extra":                 map[string]any{"auth_token": a.JWT(), "user_scope": "marscode"},
-		"query":                 string(queryJSON),
-		"user_input": map[string]any{
-			"id":       hex.EncodeToString(uiB),
-			"messages": uiMsgs,
-			"query":    string(queryJSON),
-		},
-		"history_id_list": []any{}, "missing_history": nil, "available_tool_list": []any{},
-		"mcp_tool_list": mcpList, "mcp_tool_name": mcpNames,
-		"render_context": map[string]any{"variables": string(varsJSON), "references": map[string]any{}},
-		"request_seq":    1, "queue_id": nil, "custom_agent_list": []any{}, "custom_subagent_info": map[string]any{},
+		"query":                 queryStr,
+		"user_input":            userInput,
+		"history_id_list":       []any{}, "missing_history": nil, "available_tool_list": availableTools,
+		"mcp_tool_list":         mcpList, "mcp_tool_name": mcpNames,
+		"render_context":        map[string]any{"variables": varsStr, "references": map[string]any{}},
+		"request_seq":           1, "queue_id": nil, "custom_agent_list": []any{}, "custom_subagent_info": map[string]any{},
 		"extra_config": map[string]any{
 			"disable_parallel_agent":                  true,
 			"enable_todo_list":                        true,
@@ -1604,7 +1647,7 @@ func StreamAgentV3(w http.ResponseWriter, r io.Reader, model string, offered []V
 		acc := calls[key]
 		uName, uArgs := v3UnwrapCall(acc.name, v3MergeArgs(acc.pieces), declared)
 		uName, uArgs = v3DeclaredCall(uName, uArgs, declared, offered)
-		if uName != "" {
+		if uName != "" && !(v3SlotCallRe.MatchString(uName) && !declared[uName]) {
 			ab, _ := json.Marshal(uArgs)
 			resolved = append(resolved, v3ResolvedCall{id: acc.id, name: uName, args: string(ab)})
 		}
@@ -1797,7 +1840,7 @@ func AggregateAgentV3(r io.Reader, model string, offered []V3OfferedTool) (map[s
 		acc := calls[key]
 		uName, uArgs := v3UnwrapCall(acc.name, v3MergeArgs(acc.pieces), declared)
 		uName, uArgs = v3DeclaredCall(uName, uArgs, declared, offered)
-		if uName != "" {
+		if uName != "" && !(v3SlotCallRe.MatchString(uName) && !declared[uName]) {
 			ab, _ := json.Marshal(uArgs)
 			resolved = append(resolved, v3ResolvedCall{id: acc.id, name: uName, args: string(ab)})
 		}

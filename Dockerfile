@@ -2,7 +2,7 @@
 # 多阶段构建：Go 编译 + alpine 运行时（非 root + healthcheck）。
 FROM golang:1.23-alpine AS build
 WORKDIR /src
-ARG VERSION=1.8.1
+ARG VERSION=1.8.2
 COPY go.mod ./
 RUN go mod download
 COPY . .
