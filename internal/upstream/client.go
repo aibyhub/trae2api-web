@@ -774,7 +774,7 @@ type ModelInfo struct {
 	Invisible       bool // is_invisible_to_user：内部模型（subagent 等），客户端模型列表不展示
 }
 
-// modelMenuFunctions Trae CN 客户端 model_list_by_function 实际请求的 function 全集。
+// modelMenuFunctions Trae CN 客户端 model_list_by_function 实际请求的 function 全集（11 个）。
 var modelMenuFunctions = []string{
 	"personal_assistant",
 	"assistant",
@@ -786,7 +786,7 @@ var modelMenuFunctions = []string{
 	"solo_work_remote",
 	"solo_design_lite",
 	"solo_design_remote",
-	"builder",
+	"agent",
 }
 
 // modelFunctionPriority 同一模型出现在多个 function 分组时的归属优先级。
@@ -795,6 +795,7 @@ var modelFunctionPriority = []string{
 	"solo_agent",
 	"solo_agent_lite",
 	"solo_coder",
+	"agent",
 	"builder",
 	"solo_agent_remote",
 	"solo_work_remote",

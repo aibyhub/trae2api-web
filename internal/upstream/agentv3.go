@@ -46,7 +46,8 @@ import (
 )
 
 const (
-	V3DefaultHost    = "https://api5-normal.mchost.guru"
+	V3DefaultHost    = AgentHost
+	V3FallbackHost   = "https://api5-normal.mchost.guru"
 	EpAgentTaskV3    = "/api/agent/v3/create_agent_task"
 	EpV3UploadURL    = "/api/ide/v1/get_resource_upload_url"
 	EpV3UploadCommit = "/api/ide/v1/commit_resource_upload_result"
@@ -913,12 +914,8 @@ func BuildV3Body(req map[string]any, a *auth.Auth, model, effort string, flat *V
 }
 
 // ChatAgentV3 加密并发起 POST /api/agent/v3/create_agent_task。
-func (c *Client) ChatAgentV3(ctx context.Context, a *auth.Auth, plainBody []byte) (io.ReadCloser, int, []byte, error, RateLimitInfo) {
-	sealed, err := SealV3(plainBody, nil, nil, time.Now().Unix())
-	if err != nil {
-		return nil, 0, nil, err, RateLimitInfo{}
-	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.v3Host()+EpAgentTaskV3, strings.NewReader(sealed.Body))
+func (c *Client) chatAgentV3Once(ctx context.Context, a *auth.Auth, host string, sealed *V3Sealed) (io.ReadCloser, int, []byte, error, RateLimitInfo) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, host+EpAgentTaskV3, strings.NewReader(sealed.Body))
 	if err != nil {
 		return nil, 0, nil, err, RateLimitInfo{}
 	}
@@ -932,11 +929,11 @@ func (c *Client) ChatAgentV3(ctx context.Context, a *auth.Auth, plainBody []byte
 	if err != nil {
 		switch ctx.Err() {
 		case context.DeadlineExceeded:
-			log.Printf("agent_v3 uid=%s: attempt 预算耗尽（等响应头超时）: %v", a.UID, err)
+			log.Printf("agent_v3 uid=%s host=%s: attempt 预算耗尽（等响应头超时）: %v", a.UID, host, err)
 		case context.Canceled:
-			log.Printf("agent_v3 uid=%s: client gone: %v", a.UID, err)
+			log.Printf("agent_v3 uid=%s host=%s: client gone: %v", a.UID, host, err)
 		default:
-			log.Printf("agent_v3 uid=%s: transport error: %v", a.UID, err)
+			log.Printf("agent_v3 uid=%s host=%s: transport error: %v", a.UID, host, err)
 		}
 		return nil, 0, nil, err, RateLimitInfo{}
 	}
@@ -945,12 +942,31 @@ func (c *Client) ChatAgentV3(ctx context.Context, a *auth.Auth, plainBody []byte
 		raw, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
 		resp.Body.Close()
 		rl := ResolveRateLimit(resp.StatusCode, retryAfter, string(raw), time.Now())
-		log.Printf("agent_v3 uid=%s: upstream %d %s body=%s%s",
-			a.UID, resp.StatusCode, Classify(resp.StatusCode, string(raw)), truncate(string(raw), 200), formatRateLimit(rl))
+		log.Printf("agent_v3 uid=%s host=%s: upstream %d %s body=%s%s",
+			a.UID, host, resp.StatusCode, Classify(resp.StatusCode, string(raw)), truncate(string(raw), 200), formatRateLimit(rl))
 		return nil, resp.StatusCode, raw, nil, rl
 	}
 	rl := ResolveRateLimit(resp.StatusCode, retryAfter, "", time.Now())
 	return resp.Body, resp.StatusCode, nil, nil, rl
+}
+
+func (c *Client) ChatAgentV3(ctx context.Context, a *auth.Auth, plainBody []byte) (io.ReadCloser, int, []byte, error, RateLimitInfo) {
+	sealed, err := SealV3(plainBody, nil, nil, time.Now().Unix())
+	if err != nil {
+		return nil, 0, nil, err, RateLimitInfo{}
+	}
+	host := c.v3Host()
+	rc, status, raw, terr, rl := c.chatAgentV3Once(ctx, a, host, sealed)
+	// 未显式覆盖 V3Host 时：主用 Trae CN 官方 agent 域名 trae-api-cn.mchost.guru，
+	// 若遭遇 403/404 或传输错误则回落 api5-normal.mchost.guru 再试一次。
+	if (c == nil || strings.TrimRight(c.V3Host, "/") == "") && host != V3FallbackHost && ctx.Err() == nil &&
+		(terr != nil || status == http.StatusForbidden || status == http.StatusNotFound) {
+		if rc != nil {
+			rc.Close()
+		}
+		return c.chatAgentV3Once(ctx, a, V3FallbackHost, sealed)
+	}
+	return rc, status, raw, terr, rl
 }
 
 // ── SSE 解析、run_mcp 解包与工具名纠偏 ──

@@ -28,7 +28,7 @@ func SOLOHeaders(req *http.Request, a *auth.Auth, stream bool) {
 	} else {
 		req.Header.Set("Accept", "application/json")
 	}
-	req.Header.Set("User-Agent", clientUA)
+	req.Header.Set("User-Agent", "TraeClient/TTNet")
 	at := a.JWT() // 读锁快照，防与 RefreshToken 写并发竞态
 	req.Header.Set("Authorization", "Cloud-IDE-JWT "+at)
 	req.Header.Set("X-Cloudide-Token", at)
@@ -42,11 +42,15 @@ func SOLOHeaders(req *http.Request, a *auth.Auth, stream bool) {
 	req.Header.Set("X-Ide-Version-Code", SoloVersionCode)
 	req.Header.Set("X-App-Version-Code", SoloVersionCode)
 	req.Header.Set("X-Ide-Version-Type", "stable")
+	req.Header.Set("X-Plugin-Channel", "stable_cn")
 	req.Header.Set("X-Device-Type", "windows")
 	req.Header.Set("X-OS-Version", OSVersion)
 	req.Header.Set("X-Device-Brand", DeviceBrand)
 	req.Header.Set("X-Device-Cpu", DeviceCPU)
 	req.Header.Set("Request-Traffic-Type", "prod")
+	req.Header.Set("X-User-Region", "CN")
+	req.Header.Set("X-Harness", "1")
+	req.Header.Set("X-Bridge-Transport", "aha")
 	// 追踪头（2026-10-25 真机原生日志 add_header 实录对齐）：
 	//   x-custom-trace-id: <hex32>（trace 值本体）
 	//   x-flow-traceparent: 04-<trace32>-<span16>-01（真机版本前缀是 04，非 W3C 标准 00）
